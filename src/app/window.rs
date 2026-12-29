@@ -17,7 +17,7 @@ use crate::ui::{
     AboutPage, DashboardPage, DependencyGraph, InspectorPage, ServicesView, SettingsPage, Sidebar,
     SidebarPage, UnitFilePage,
 };
-use crate::utils::needs_confirmation;
+use crate::utils::confirmation_text;
 use crate::RUNTIME;
 
 const FOLLOW_INTERVAL_MS: u64 = 2_000;
@@ -971,7 +971,8 @@ impl SystemdHubWindow {
         ));
     }
 
-    /// Run `action` on the open unit, asking first when it could end the session.
+    /// Run `action` on the open unit, asking first when it could end the session
+    /// or takes other running units down with it.
     fn perform_service_action(&self, action: ServiceAction) {
         let Some(id) = self.imp().selected_unit.borrow().clone() else {
             self.toast("No unit selected");
@@ -981,28 +982,45 @@ impl SystemdHubWindow {
     }
 
     fn request_action(&self, id: UnitId, action: ServiceAction) {
-        if !needs_confirmation(&id.name, action) {
-            self.run_action(id, action);
-            return;
-        }
         glib::spawn_future_local(clone!(
             #[weak(rename_to = window)]
             self,
             async move {
-                let heading = format!("{} {id}?", action.label());
-                let body = "This unit is important to your session or system. \
-                    You could lose your desktop, network, sound or remote access.";
-                if window
-                    .confirm(&heading, body, "Cancel", action.label())
-                    .await
-                {
-                    window.run_action(id, action);
-                } else {
-                    // The Enabled switch already moved; put it back.
-                    window.load_unit_detail(id);
+                let affected = window.affected_by(&id, action).await;
+                if let Some(body) = confirmation_text(&id.name, action, &affected) {
+                    let heading = format!("{} {id}?", action.label());
+                    if !window
+                        .confirm(&heading, &body, "Cancel", action.label())
+                        .await
+                    {
+                        // The Enabled switch already moved; put it back.
+                        window.load_unit_detail(id);
+                        return;
+                    }
                 }
+                window.run_action(id, action);
             }
         ));
+    }
+
+    /// Running units that stop or restart along with `id`.
+    async fn affected_by(&self, id: &UnitId, action: ServiceAction) -> Vec<String> {
+        if !matches!(action, ServiceAction::Stop | ServiceAction::Restart) {
+            return Vec::new();
+        }
+        let Some(service) = self.imp().unit_service.borrow().clone() else {
+            return Vec::new();
+        };
+        let id_for_task = id.clone();
+        RUNTIME
+            .spawn(async move { service.stop_impact(&id_for_task).await })
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+            .unwrap_or_else(|e| {
+                // Unknown impact must not make the unit impossible to stop.
+                tracing::warn!(error = %format!("{e:#}"), unit = %id, "failed to find affected units");
+                Vec::new()
+            })
     }
 
     /// Ask before something destructive. `cancel` is the default and Esc answer.

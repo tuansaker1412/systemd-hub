@@ -1,10 +1,10 @@
 //! Geometry of the three-column dependency graph.
 
-pub const NODE_WIDTH: f64 = 270.0;
+pub const NODE_WIDTH: f64 = 236.0;
 pub const NODE_HEIGHT: f64 = 52.0;
 const ROW_GAP: f64 = 12.0;
-const COLUMN_GAP: f64 = 120.0;
-const MARGIN: f64 = 24.0;
+const COLUMN_GAP: f64 = 68.0;
+const MARGIN: f64 = 16.0;
 
 /// Nodes shown per column before the rest is folded.
 pub const MAX_ROWS: usize = 12;

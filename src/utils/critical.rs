@@ -2,8 +2,36 @@
 
 use crate::models::{ServiceAction, UnitKind};
 
-/// Whether `action` on `name` should be confirmed first.
-pub fn needs_confirmation(name: &str, action: ServiceAction) -> bool {
+/// Affected units named in the question before the rest is only counted.
+const MAX_LISTED: usize = 10;
+
+/// What to warn about before `action` on `name`, or `None` if it can just run.
+/// `affected` are the running units that stop or restart along with it.
+pub fn confirmation_text(name: &str, action: ServiceAction, affected: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if is_critical_action(name, action) {
+        parts.push(
+            "This unit is important to your session or system. \
+             You could lose your desktop, network, sound or remote access."
+                .to_string(),
+        );
+    }
+    if !affected.is_empty() {
+        let effect = match action {
+            ServiceAction::Restart => "restart",
+            _ => "stop",
+        };
+        let mut lines = vec![format!("These running units will also {effect}:")];
+        lines.extend(affected.iter().take(MAX_LISTED).cloned());
+        if affected.len() > MAX_LISTED {
+            lines.push(format!("and {} more", affected.len() - MAX_LISTED));
+        }
+        parts.push(lines.join("\n"));
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+fn is_critical_action(name: &str, action: ServiceAction) -> bool {
     let disruptive = matches!(
         action,
         ServiceAction::Stop | ServiceAction::Restart | ServiceAction::Disable
@@ -81,14 +109,32 @@ mod tests {
     }
 
     #[test]
+    fn affected_units_are_named_and_the_rest_counted() {
+        use ServiceAction::*;
+        assert_eq!(confirmation_text("nginx.service", Stop, &[]), None);
+
+        let one = ["php.service".to_string()];
+        let text = confirmation_text("nginx.service", Stop, &one).unwrap();
+        assert_eq!(text, "These running units will also stop:\nphp.service");
+        let text = confirmation_text("nginx.service", Restart, &one).unwrap();
+        assert!(text.contains("also restart"));
+        let text = confirmation_text("dbus.service", Stop, &one).unwrap();
+        assert!(text.contains("important") && text.contains("php.service"));
+
+        let many: Vec<String> = (0..14).map(|i| format!("{i}.service")).collect();
+        let text = confirmation_text("nginx.service", Stop, &many).unwrap();
+        assert!(text.ends_with("and 4 more"));
+    }
+
+    #[test]
     fn only_disruptive_actions_are_confirmed() {
         use ServiceAction::*;
         for action in [Stop, Restart, Disable] {
-            assert!(needs_confirmation("dbus.service", action));
-            assert!(!needs_confirmation("nginx.service", action));
+            assert!(is_critical_action("dbus.service", action));
+            assert!(!is_critical_action("nginx.service", action));
         }
         for action in [Start, Reload, Enable] {
-            assert!(!needs_confirmation("dbus.service", action));
+            assert!(!is_critical_action("dbus.service", action));
         }
     }
 }

@@ -227,7 +227,7 @@ impl DependencyGraph {
         bottom.append(&legend);
 
         let note = Label::builder()
-            .label("Arrows point to the unit that is needed. Relations from units that are not loaded are unknown to systemd.")
+            .label("Arrows point to the unit that is needed or activated. Relations from units that are not loaded are unknown to systemd.")
             .css_classes(["caption", "dimmed"])
             .xalign(0.0)
             .wrap(true)
@@ -244,7 +244,7 @@ impl DependencyGraph {
 
         let dialog = adw::Dialog::builder()
             .title("Dependencies")
-            .content_width(1140)
+            .content_width(920)
             .content_height(720)
             .child(&toolbar)
             .build();
