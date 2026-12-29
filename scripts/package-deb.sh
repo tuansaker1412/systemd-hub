@@ -75,7 +75,7 @@ Architecture: ${ARCH_DEB}
 Maintainer: ${MAINTAINER}
 Installed-Size: ${INSTALLED_SIZE}
 Depends: libgtk-4-1, libadwaita-1-0, libc6
-Recommends: systemd, systemd-sysv
+Recommends: systemd, systemd-sysv, pkexec | policykit-1
 Description: Native Linux systemd service manager
  Systemd Hub is a GTK 4 / libadwaita desktop app for managing
  systemd services over D-Bus (start/stop/restart, logs, dashboard).

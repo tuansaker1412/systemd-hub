@@ -58,7 +58,8 @@ The app talks to systemd over D-Bus (`org.freedesktop.systemd1`) instead of spaw
 | About page (logo, version, developer, repo & issues) | ✅ |
 | Toast feedback for actions and errors | ✅ |
 | Keyboard shortcuts | ✅ |
-| Unit file editor | 🔜 |
+| Unit file editor (drop-ins, syntax check, undo) | ✅ |
+| Confirmation before interrupting critical units | ✅ |
 | Timers / sockets / paths views | ✅ |
 | Dependency graph | 🔜 |
 
@@ -258,6 +259,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes. Latest: **v0.1.3**.
 ## ⚠ Notes
 
 - Privileged service actions may trigger **Polkit** authentication on the system bus. User services normally do not, so actions on them take effect immediately.
+- Editing system units writes to `/etc/systemd/system` through `pkexec` (needs polkit). Vendor files under `/usr/lib` are never modified.
 - Journal output and unit metadata can contain sensitive information — be careful with logs, screenshots, and test fixtures.
 - Theme preference (System / Light / Dark) is configurable in **Settings** and stored under `~/.config/systemd-hub/settings`.
 

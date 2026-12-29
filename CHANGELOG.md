@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Timers**, **Sockets**, and **Paths** pages for system and user units, with next/last run, listen addresses, watched paths, and the unit each one activates
 - Button in the detail panel to jump from a timer, socket, or path to the unit it activates
 - **Origin** badge column in the unit list
+- **File** tab showing a unit's file and drop-ins, with an editor: units you wrote are edited in place, everything else through `override.conf`, so vendor files are never changed
+- Edits are checked with `systemd-analyze verify` before saving; system files are written through `pkexec`
+- **Remove Override** returns a unit to its original settings
+- Confirmation before stopping, restarting, or disabling units the session or network depends on
+- Warning before unsaved edits are lost
 
 ### Changed
 

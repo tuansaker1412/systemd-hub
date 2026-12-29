@@ -110,6 +110,8 @@ Các model nên giữ logic domain nhỏ, ví dụ `status_label()` hoặc `is_r
 - Dashboard hệ thống.
 - Danh sách `.service` unit.
 - Phân loại service (filter chips): Applications (mặc định), System, Custom, User, Generated, All.
+- Tab File: xem và sửa unit file (`src/services/unit_files.rs`). File tự viết sửa trực tiếp, còn lại dùng drop-in `override.conf`; không bao giờ sửa file của package.
+- Hỏi trước khi Stop/Restart/Disable unit quan trọng (`src/utils/critical.rs`).
 - Trang Timers, Sockets, Paths dùng chung danh sách và panel chi tiết với Services, chỉ đổi `UnitKind` và cột.
 - Chi tiết unit; mở được unit do timer/socket/path kích hoạt.
 - Start, Stop, Restart, Reload, Enable, Disable qua D-Bus.
@@ -155,6 +157,8 @@ Yêu cầu hệ thống: Linux có systemd, Rust stable, GTK 4.12+, libadwaita 1
 - Log lỗi quan trọng bằng `tracing`.
 - Giữ module nhỏ, tập trung đúng trách nhiệm.
 - Với tính năng liên quan quyền hệ thống, kiểm tra tác động Polkit và system bus. User services thường không hỏi mật khẩu.
+- Ghi file hệ thống chỉ qua `pkexec` trong service layer, không qua shell, và chỉ tới đường dẫn app tự tính.
+- `systemd-analyze verify --user` ghi đè socket của user manager đang chạy; luôn đặt `XDG_RUNTIME_DIR` riêng như trong `unit_files.rs`.
 
 ## Điểm Cần Lưu Ý
 

@@ -63,6 +63,7 @@ Source4:        systemd-hub.svg
 BuildArch:      ${ARCH}
 
 Requires:       gtk4 libadwaita
+Recommends:     polkit
 
 %description
 Systemd Hub is a GTK 4 / libadwaita desktop app for managing
