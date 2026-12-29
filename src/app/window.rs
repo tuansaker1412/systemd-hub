@@ -16,6 +16,7 @@ use crate::services::{
 use crate::ui::{
     AboutPage, DashboardPage, InspectorPage, ServicesView, SettingsPage, Sidebar, SidebarPage,
 };
+use crate::utils::needs_confirmation;
 use crate::RUNTIME;
 
 const FOLLOW_INTERVAL_MS: u64 = 2_000;
@@ -601,12 +602,53 @@ impl SystemdHubWindow {
         ));
     }
 
+    /// Run `action` on the open unit, asking first when it could end the session.
     fn perform_service_action(&self, action: ServiceAction) {
-        let imp = self.imp();
-        let Some(id) = imp.selected_unit.borrow().clone() else {
+        let Some(id) = self.imp().selected_unit.borrow().clone() else {
             self.toast("No unit selected");
             return;
         };
+        self.request_action(id, action);
+    }
+
+    fn request_action(&self, id: UnitId, action: ServiceAction) {
+        if !needs_confirmation(&id.name, action) {
+            self.run_action(id, action);
+            return;
+        }
+        glib::spawn_future_local(clone!(
+            #[weak(rename_to = window)]
+            self,
+            async move {
+                let heading = format!("{} {id}?", action.label());
+                let body = "This unit is important to your session or system. \
+                    You could lose your desktop, network, sound or remote access.";
+                if window
+                    .confirm(&heading, body, "Cancel", action.label())
+                    .await
+                {
+                    window.run_action(id, action);
+                } else {
+                    // The Enabled switch already moved; put it back.
+                    window.load_unit_detail(id);
+                }
+            }
+        ));
+    }
+
+    /// Ask before something destructive. `cancel` is the default and Esc answer.
+    async fn confirm(&self, heading: &str, body: &str, cancel: &str, confirm: &str) -> bool {
+        let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+        dialog.add_response("cancel", cancel);
+        dialog.add_response("confirm", confirm);
+        dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        dialog.choose_future(self).await == "confirm"
+    }
+
+    fn run_action(&self, id: UnitId, action: ServiceAction) {
+        let imp = self.imp();
         let Some(service) = imp.unit_service.borrow().clone() else {
             return;
         };
