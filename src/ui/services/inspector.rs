@@ -1,4 +1,4 @@
-//! Collapsible inspector: service details and logs as separate pages.
+//! Collapsible inspector: unit details, files and logs as separate pages.
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
@@ -6,12 +6,13 @@ use libadwaita as adw;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::ui::{LogViewer, ServiceDetailPage};
+use crate::ui::{LogViewer, ServiceDetailPage, UnitFilePage};
 
 /// Which page is visible in the inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorPage {
     Details,
+    File,
     Logs,
 }
 
@@ -20,10 +21,11 @@ type CollapseHandlers = Rc<RefCell<Vec<Box<dyn Fn()>>>>;
 
 /// Right-hand panel shown only when a service is selected.
 ///
-/// Contains a view switcher for Details vs Logs and a collapse control.
+/// Contains a view switcher for Details, File and Logs and a collapse control.
 pub struct ServiceInspector {
     pub widget: adw::ToolbarView,
     detail: ServiceDetailPage,
+    file: UnitFilePage,
     logs: LogViewer,
     stack: adw::ViewStack,
     page_handlers: PageHandlers,
@@ -33,6 +35,7 @@ pub struct ServiceInspector {
 impl ServiceInspector {
     pub fn new() -> Self {
         let detail = ServiceDetailPage::new();
+        let file = UnitFilePage::new();
         let logs = LogViewer::new();
 
         let stack = adw::ViewStack::new();
@@ -42,12 +45,15 @@ impl ServiceInspector {
         let details_page = stack.add_titled(&detail.widget, Some("details"), "Details");
         details_page.set_icon_name(Some("dialog-information-symbolic"));
 
+        let file_page = stack.add_titled(&file.widget, Some("file"), "File");
+        file_page.set_icon_name(Some("text-x-generic-symbolic"));
+
         let logs_page = stack.add_titled(&logs.widget, Some("logs"), "Logs");
         logs_page.set_icon_name(Some("utilities-system-monitor-symbolic"));
 
         let switcher = adw::ViewSwitcher::new();
         switcher.set_stack(Some(&stack));
-        switcher.set_policy(adw::ViewSwitcherPolicy::Wide);
+        switcher.set_policy(adw::ViewSwitcherPolicy::Narrow);
 
         let collapse_btn = gtk::Button::from_icon_name("go-next-symbolic");
         collapse_btn.set_tooltip_text(Some("Collapse panel"));
@@ -72,6 +78,7 @@ impl ServiceInspector {
             stack.connect_notify_local(Some("visible-child-name"), move |stack, _| {
                 let page = match stack.visible_child_name().as_deref() {
                     Some("logs") => InspectorPage::Logs,
+                    Some("file") => InspectorPage::File,
                     _ => InspectorPage::Details,
                 };
                 for handler in handlers.borrow().iter() {
@@ -92,6 +99,7 @@ impl ServiceInspector {
         Self {
             widget: toolbar,
             detail,
+            file,
             logs,
             stack,
             page_handlers,
@@ -101,6 +109,10 @@ impl ServiceInspector {
 
     pub fn detail(&self) -> &ServiceDetailPage {
         &self.detail
+    }
+
+    pub fn file(&self) -> &UnitFilePage {
+        &self.file
     }
 
     pub fn logs(&self) -> &LogViewer {
@@ -118,6 +130,7 @@ impl ServiceInspector {
     pub fn visible_page(&self) -> InspectorPage {
         match self.stack.visible_child_name().as_deref() {
             Some("logs") => InspectorPage::Logs,
+            Some("file") => InspectorPage::File,
             _ => InspectorPage::Details,
         }
     }
@@ -136,6 +149,7 @@ impl ServiceInspector {
 
     pub fn clear(&self) {
         self.detail.clear();
+        self.file.clear();
         self.logs.clear();
         self.show_details();
     }

@@ -29,7 +29,14 @@ impl SystemdHubApplication {
             #[weak(rename_to = app)]
             self,
             move |_, _| {
-                app.quit();
+                // Close windows instead of quitting outright: they may hold unsaved edits.
+                let windows = app.windows();
+                if windows.is_empty() {
+                    app.quit();
+                }
+                for window in windows {
+                    window.close();
+                }
             }
         ));
         self.add_action(&quit);

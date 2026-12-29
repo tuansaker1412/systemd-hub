@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::models::{UnitId, UnitSummary};
 use crate::ui::services::inspector::{InspectorPage, ServiceInspector};
-use crate::ui::{LogViewer, ServiceDetailPage, ServiceListPage};
+use crate::ui::{LogViewer, ServiceDetailPage, ServiceListPage, UnitFilePage};
 
 /// Composed Services page used by the main window.
 ///
@@ -69,6 +69,10 @@ impl ServicesView {
 
     pub fn detail(&self) -> &ServiceDetailPage {
         self.inspector.detail()
+    }
+
+    pub fn file(&self) -> &UnitFilePage {
+        self.inspector.file()
     }
 
     pub fn logs(&self) -> &LogViewer {
@@ -140,10 +144,6 @@ impl ServicesView {
 
     pub fn connect_inspector_page_changed<F: Fn(InspectorPage) + 'static>(&self, f: F) {
         self.inspector.connect_page_changed(f);
-    }
-
-    pub fn connect_collapse_clicked<F: Fn() + 'static>(&self, f: F) {
-        self.inspector.connect_collapse_clicked(f);
     }
 }
 

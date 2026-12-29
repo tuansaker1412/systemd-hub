@@ -1,9 +1,10 @@
 //! Unit listing, detail, and lifecycle actions via the D-Bus layer.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+use super::unit_files::{self, EditTarget, UnitFiles};
 use crate::dbus::SystemdClient;
 use crate::models::{ServiceAction, UnitDetail, UnitId, UnitKind, UnitScope, UnitSummary};
 
@@ -69,6 +70,54 @@ impl UnitService {
     pub async fn perform_action(&self, unit: &UnitId, action: ServiceAction) -> Result<()> {
         let client = self.client(unit.scope).await?;
         client.perform_action(&unit.name, action).await
+    }
+
+    /// Read the unit's file, its drop-ins and where edits would go.
+    pub async fn load_files(&self, unit: &UnitId) -> Result<UnitFiles> {
+        let client = self.client(unit.scope).await?;
+        let sources = client.unit_sources(&unit.name).await?;
+        let unit = unit.clone();
+        tokio::task::spawn_blocking(move || {
+            unit_files::load(&unit, &sources.fragment, &sources.drop_ins, sources.active)
+        })
+        .await
+        .context("reading unit files failed")
+    }
+
+    /// New problems `content` would introduce; empty when it looks fine.
+    pub async fn check_file(&self, files: &UnitFiles, content: &str) -> Vec<String> {
+        unit_files::check(files, content).await
+    }
+
+    /// Write the edited file, then make the manager reload its configuration.
+    ///
+    /// `Ok(Some(warning))` means the file was written but the reload failed.
+    pub async fn save_file(
+        &self,
+        unit: &UnitId,
+        target: &EditTarget,
+        text: &str,
+    ) -> Result<Option<String>> {
+        unit_files::write(unit.scope, target, text).await?;
+        Ok(self.reload_after_write(unit.scope).await)
+    }
+
+    /// Delete the unit's `override.conf`, then reload the manager.
+    pub async fn remove_override(
+        &self,
+        unit: &UnitId,
+        target: &EditTarget,
+    ) -> Result<Option<String>> {
+        unit_files::remove_override(unit.scope, target).await?;
+        Ok(self.reload_after_write(unit.scope).await)
+    }
+
+    async fn reload_after_write(&self, scope: UnitScope) -> Option<String> {
+        let reload = async { self.client(scope).await?.reload_daemon().await };
+        let error = reload.await.err()?;
+        Some(format!(
+            "systemd did not reload its configuration: {error:#}"
+        ))
     }
 }
 

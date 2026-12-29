@@ -76,6 +76,9 @@ trait Unit {
     #[zbus(property, name = "FragmentPath")]
     fn fragment_path(&self) -> zbus::fdo::Result<String>;
 
+    #[zbus(property, name = "DropInPaths")]
+    fn drop_in_paths(&self) -> zbus::fdo::Result<Vec<String>>;
+
     #[zbus(property, name = "CanReload")]
     fn can_reload(&self) -> zbus::fdo::Result<bool>;
 
@@ -151,6 +154,13 @@ trait Path {
     /// (condition, path)
     #[zbus(property, name = "Paths")]
     fn paths(&self) -> zbus::fdo::Result<Vec<(String, String)>>;
+}
+
+/// Files systemd loaded a unit from.
+pub struct UnitSources {
+    pub fragment: String,
+    pub drop_ins: Vec<String>,
+    pub active: bool,
 }
 
 /// Thin async client around one systemd manager (system or user).
@@ -333,14 +343,7 @@ impl SystemdClient {
             .await
             .context("failed to create Manager proxy")?;
 
-        let path = match manager.get_unit(name).await {
-            Ok(path) => path,
-            Err(_) => manager
-                .load_unit(name)
-                .await
-                .with_context(|| format!("LoadUnit({name}) failed (unit not loaded)"))?,
-        };
-
+        let path = load_path(&manager, name).await?;
         let unit = self.unit_proxy(&path).await?;
 
         let description = unit.description().await.unwrap_or_default();
@@ -370,6 +373,28 @@ impl SystemdClient {
             enabled_state,
             unit_path: path.to_string(),
         })
+    }
+
+    /// Where the unit's configuration comes from.
+    pub async fn unit_sources(&self, name: &str) -> Result<UnitSources> {
+        let manager = ManagerProxy::new(&self.connection)
+            .await
+            .context("failed to create Manager proxy")?;
+        let path = load_path(&manager, name).await?;
+        let unit = self.unit_proxy(&path).await?;
+        Ok(UnitSources {
+            fragment: unit.fragment_path().await?,
+            drop_ins: unit.drop_in_paths().await?,
+            active: unit.active_state().await? == "active",
+        })
+    }
+
+    /// `daemon-reload`, needed after unit files change.
+    pub async fn reload_daemon(&self) -> Result<()> {
+        let manager = ManagerProxy::new(&self.connection)
+            .await
+            .context("failed to create Manager proxy")?;
+        call_interactive::<()>(&manager, "Reload", &()).await
     }
 
     /// Perform a lifecycle or enable/disable action.
@@ -456,6 +481,17 @@ impl SystemdClient {
         }
 
         Ok(())
+    }
+}
+
+/// Object path of a unit, loading it first if it is not in memory.
+async fn load_path(manager: &ManagerProxy<'_>, name: &str) -> Result<OwnedObjectPath> {
+    match manager.get_unit(name).await {
+        Ok(path) => Ok(path),
+        Err(_) => manager
+            .load_unit(name)
+            .await
+            .with_context(|| format!("LoadUnit({name}) failed (unit not loaded)")),
     }
 }
 

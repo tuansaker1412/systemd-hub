@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use crate::models::{ServiceAction, UnitId, UnitKind, UnitSummary};
 use crate::services::{
-    JournalService, SettingsService, SystemInfoService, UnitListing, UnitService,
+    JournalService, SettingsService, SystemInfoService, UnitFiles, UnitListing, UnitService,
 };
 use crate::ui::{
     AboutPage, DashboardPage, InspectorPage, ServicesView, SettingsPage, Sidebar, SidebarPage,
+    UnitFilePage,
 };
 use crate::utils::needs_confirmation;
 use crate::RUNTIME;
@@ -60,6 +61,8 @@ mod imp {
         pub list_task: RefCell<Option<tokio::task::AbortHandle>>,
         /// Scroll to the open unit once the pending listing arrives.
         pub reveal_selected: Cell<bool>,
+        /// An "unsaved changes" question is on screen.
+        pub asking_unsaved: Cell<bool>,
         /// Last partial-listing warning shown, so refreshes do not repeat it.
         pub list_warning: RefCell<Option<String>>,
         pub follow_source: RefCell<Option<SourceId>>,
@@ -79,6 +82,7 @@ mod imp {
             let obj = self.obj();
             obj.build_ui();
             obj.setup_actions();
+            obj.setup_close_guard();
             obj.load_dashboard();
             obj.refresh_units();
         }
@@ -153,6 +157,9 @@ impl SystemdHubWindow {
             #[weak(rename_to = window)]
             self,
             move |page| {
+                if window.keep_unsaved_page(page) {
+                    return;
+                }
                 {
                     let stack = window.imp().content_stack.borrow();
                     let Some(stack) = stack.as_ref() else {
@@ -243,14 +250,28 @@ impl SystemdHubWindow {
                 }
             ));
 
-            // Closing the inspector (button or hide gesture) drops highlight.
-            view.connect_collapse_clicked(clone!(
+            view.file().connect_save(clone!(
                 #[weak(rename_to = window)]
                 self,
-                move || {
-                    window.close_unit_detail();
-                }
+                move |files, text| window.save_unit_file(files, text)
             ));
+            view.file().connect_remove_override(clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |files| window.remove_override(files)
+            ));
+            view.file().connect_cancel(clone!(
+                #[weak(rename_to = window)]
+                self,
+                move || window.guard_unsaved(|window| {
+                    if let Some(page) = window.file_page() {
+                        page.stop_editing();
+                    }
+                    window.refresh_files();
+                })
+            ));
+
+            // Closing the inspector (button or hide gesture) drops highlight.
             view.widget.connect_notify_local(
                 Some("show-sidebar"),
                 clone!(
@@ -260,7 +281,14 @@ impl SystemdHubWindow {
                         if !split.shows_sidebar() {
                             // Gesture/button hid the panel — clear open unit + highlight.
                             let still_open = window.imp().selected_unit.borrow().is_some();
-                            if still_open {
+                            if still_open && window.has_unsaved_edits() {
+                                // Bring the panel back while asking.
+                                let split = split.clone();
+                                glib::idle_add_local_once(move || {
+                                    split.set_show_sidebar(true);
+                                    window.guard_unsaved(Self::close_unit_detail);
+                                });
+                            } else if still_open {
                                 window.close_unit_detail();
                             }
                         }
@@ -323,6 +351,7 @@ impl SystemdHubWindow {
 
     fn toast(&self, message: &str) {
         let toast = adw::Toast::new(message);
+        toast.set_use_markup(false);
         toast.set_timeout(3);
         if let Some(overlay) = self.imp().toast_overlay.borrow().as_ref() {
             overlay.add_toast(toast);
@@ -450,6 +479,9 @@ impl SystemdHubWindow {
                             }
                         }
                     }
+                    if self.has_unsaved_edits() {
+                        return;
+                    }
                     self.close_unit_detail();
                 } else {
                     *imp.selected_unit.borrow_mut() = None;
@@ -494,6 +526,10 @@ impl SystemdHubWindow {
     ///
     /// Units only ever activate units of their own manager, so the scope carries over.
     fn open_related_unit(&self, name: String) {
+        self.guard_unsaved(move |window| window.jump_to_unit(name));
+    }
+
+    fn jump_to_unit(&self, name: String) {
         let imp = self.imp();
         let Some(scope) = imp.selected_unit.borrow().as_ref().map(|id| id.scope) else {
             return;
@@ -514,7 +550,12 @@ impl SystemdHubWindow {
 
     /// Explicit row activate (single-click / Enter): open inspector + load detail.
     fn on_unit_activated(&self, unit: UnitSummary) {
-        self.open_unit(unit.id());
+        let id = unit.id();
+        let already_open = self.imp().selected_unit.borrow().as_ref() == Some(&id);
+        if already_open && self.has_unsaved_edits() {
+            return;
+        }
+        self.guard_unsaved(move |window| window.open_unit(id));
     }
 
     fn open_unit(&self, id: UnitId) {
@@ -524,6 +565,7 @@ impl SystemdHubWindow {
         if let Some(view) = imp.services_view.borrow().as_ref() {
             view.open_details(&id);
             view.detail().set_loading(&id);
+            view.file().clear();
             view.logs().clear();
         }
         self.set_follow_mode(false);
@@ -552,16 +594,270 @@ impl SystemdHubWindow {
 
     fn on_inspector_page_changed(&self, page: InspectorPage) {
         match page {
-            InspectorPage::Details => {
+            InspectorPage::Details | InspectorPage::File => {
                 // Stop auto-follow when leaving logs.
                 if let Some(view) = self.imp().services_view.borrow().as_ref() {
                     view.logs().set_follow_enabled(false);
                 }
                 self.set_follow_mode(false);
+                if page == InspectorPage::File {
+                    self.refresh_files();
+                }
             }
             InspectorPage::Logs => {
                 self.refresh_logs();
             }
+        }
+    }
+
+    fn setup_close_guard(&self) {
+        self.connect_close_request(|window| {
+            if !window.has_unsaved_edits() {
+                return glib::Propagation::Proceed;
+            }
+            window.guard_unsaved(|window| window.close());
+            glib::Propagation::Stop
+        });
+    }
+
+    fn file_page(&self) -> Option<UnitFilePage> {
+        let view = self.imp().services_view.borrow();
+        view.as_ref().map(|view| view.file().clone())
+    }
+
+    fn has_unsaved_edits(&self) -> bool {
+        self.file_page().is_some_and(|page| page.is_dirty())
+    }
+
+    /// Run `then` right away, or after the user agrees to lose unsaved edits.
+    fn guard_unsaved(&self, then: impl FnOnce(&Self) + 'static) {
+        if !self.has_unsaved_edits() {
+            then(self);
+            return;
+        }
+        if self.imp().asking_unsaved.replace(true) {
+            return;
+        }
+        glib::spawn_future_local(clone!(
+            #[weak(rename_to = window)]
+            self,
+            async move {
+                let discard = window
+                    .confirm(
+                        "Discard unsaved changes?",
+                        "Your edits to this unit file have not been saved.",
+                        "Keep Editing",
+                        "Discard",
+                    )
+                    .await;
+                window.imp().asking_unsaved.set(false);
+                if discard {
+                    if let Some(page) = window.file_page() {
+                        page.stop_editing();
+                    }
+                    then(&window);
+                }
+            }
+        ));
+    }
+
+    /// Switching to another unit kind closes the editor. With unsaved edits, go
+    /// back to the current kind, ask, and return true to stop the switch.
+    fn keep_unsaved_page(&self, page: SidebarPage) -> bool {
+        let current = self.imp().unit_kind.get();
+        let SidebarPage::Units(kind) = page else {
+            return false;
+        };
+        if kind == current || !self.has_unsaved_edits() {
+            return false;
+        }
+        // Not from inside the selection signal that is still being handled.
+        glib::idle_add_local_once(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move || {
+                window.select_page(SidebarPage::Units(current));
+                window.guard_unsaved(move |window| window.select_page(page));
+            }
+        ));
+        true
+    }
+
+    fn select_page(&self, page: SidebarPage) {
+        if let Some(sidebar) = self.imp().sidebar.borrow().as_ref() {
+            sidebar.select_page(page);
+        }
+    }
+
+    /// Load the open unit's files into the File tab, unless they are being edited.
+    fn refresh_files(&self) {
+        let imp = self.imp();
+        let (Some(id), Some(page), Some(service)) = (
+            imp.selected_unit.borrow().clone(),
+            self.file_page(),
+            imp.unit_service.borrow().clone(),
+        ) else {
+            return;
+        };
+        if page.is_editing() {
+            return;
+        }
+        page.set_loading();
+        glib::spawn_future_local(clone!(
+            #[weak(rename_to = window)]
+            self,
+            async move {
+                let id_for_task = id.clone();
+                let result = RUNTIME
+                    .spawn(async move { service.load_files(&id_for_task).await })
+                    .await;
+                if window.imp().selected_unit.borrow().as_ref() != Some(&id) || page.is_editing() {
+                    return;
+                }
+                match result {
+                    Ok(Ok(files)) => page.set_files(files),
+                    Ok(Err(e)) => {
+                        tracing::error!(error = %format!("{e:#}"), unit = %id, "failed to load unit files");
+                        page.set_error(&format!("{e:#}"));
+                    }
+                    Err(e) => page.set_error(&e.to_string()),
+                }
+            }
+        ));
+    }
+
+    /// Check the edited text, ask about any problems, then write it.
+    fn save_unit_file(&self, files: UnitFiles, text: String) {
+        let (Some(page), Some(service)) =
+            (self.file_page(), self.imp().unit_service.borrow().clone())
+        else {
+            return;
+        };
+        let Ok(target) = files.target.clone() else {
+            return;
+        };
+        page.set_busy(true);
+        glib::spawn_future_local(clone!(
+            #[weak(rename_to = window)]
+            self,
+            async move {
+                let (id, active) = (files.id.clone(), files.active);
+                let checker = service.clone();
+                let text_to_check = text.clone();
+                let problems = RUNTIME
+                    .spawn(async move { checker.check_file(&files, &text_to_check).await })
+                    .await
+                    .unwrap_or_else(|e| vec![e.to_string()]);
+                if !problems.is_empty() {
+                    let save_anyway = window
+                        .confirm(
+                            "Save with problems?",
+                            &problems.join("\n"),
+                            "Keep Editing",
+                            "Save Anyway",
+                        )
+                        .await;
+                    if !save_anyway {
+                        page.set_busy(false);
+                        return;
+                    }
+                }
+                let id_for_task = id.clone();
+                let result = RUNTIME
+                    .spawn(async move { service.save_file(&id_for_task, &target, &text).await })
+                    .await
+                    .unwrap_or_else(|e| Err(e.into()));
+                window.finish_file_change(id, active, "Saved", result);
+            }
+        ));
+    }
+
+    fn remove_override(&self, files: UnitFiles) {
+        let (Some(page), Some(service)) =
+            (self.file_page(), self.imp().unit_service.borrow().clone())
+        else {
+            return;
+        };
+        let Ok(target) = files.target.clone() else {
+            return;
+        };
+        glib::spawn_future_local(clone!(
+            #[weak(rename_to = window)]
+            self,
+            async move {
+                let body = format!(
+                    "This deletes {} and returns {} to its original settings.",
+                    target.path.display(),
+                    files.id
+                );
+                if !window
+                    .confirm("Remove override?", &body, "Cancel", "Remove")
+                    .await
+                {
+                    return;
+                }
+                page.set_busy(true);
+                let (id, active) = (files.id.clone(), files.active);
+                let id_for_task = id.clone();
+                let result = RUNTIME
+                    .spawn(async move { service.remove_override(&id_for_task, &target).await })
+                    .await
+                    .unwrap_or_else(|e| Err(e.into()));
+                window.finish_file_change(id, active, "Removed the override", result);
+            }
+        ));
+    }
+
+    /// Report a finished write and reload what is on screen. On failure the
+    /// editor keeps its text.
+    fn finish_file_change(
+        &self,
+        id: UnitId,
+        active: bool,
+        done: &str,
+        result: anyhow::Result<Option<String>>,
+    ) {
+        let still_open = self.imp().selected_unit.borrow().as_ref() == Some(&id);
+        let page = self.file_page().filter(|_| still_open);
+        match result {
+            Ok(warning) => {
+                if let Some(page) = page {
+                    page.stop_editing();
+                    self.refresh_files();
+                    self.load_unit_detail(id.clone());
+                }
+                if let Some(warning) = warning {
+                    tracing::error!(unit = %id, %warning, "reload after write failed");
+                    self.toast(&format!("{done}, but {warning}"));
+                } else if active {
+                    self.toast_restart(&format!("{done}. Restart {id} to apply"), id);
+                } else {
+                    self.toast(&format!("{done}: {id}"));
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), unit = %id, "unit file change failed");
+                if let Some(page) = page {
+                    page.set_busy(false);
+                }
+                self.toast(&format!("Not changed: {e:#}"));
+            }
+        }
+    }
+
+    /// Toast that offers a restart but never restarts by itself.
+    fn toast_restart(&self, message: &str, id: UnitId) {
+        let toast = adw::Toast::new(message);
+        toast.set_use_markup(false);
+        toast.set_timeout(10);
+        toast.set_button_label(Some("Restart"));
+        toast.connect_button_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| window.request_action(id.clone(), ServiceAction::Restart)
+        ));
+        if let Some(overlay) = self.imp().toast_overlay.borrow().as_ref() {
+            overlay.add_toast(toast);
         }
     }
 

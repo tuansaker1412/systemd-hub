@@ -962,6 +962,7 @@ dependencies = [
  "libadwaita",
  "once_cell",
  "serde",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
