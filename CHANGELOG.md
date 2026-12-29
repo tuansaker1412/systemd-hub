@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **User services** (`systemctl --user`): the **User** chip now lists units from the user manager, with details, lifecycle actions, enable/disable, and logs
+- **Scope** row (System / User) in the service detail panel
+
+### Changed
+
+- Units are identified by scope and name, so same-named system and user services (e.g. `dbus.service`) are kept apart
+- If one manager is unreachable, services from the other are still listed and a warning is shown
+- A pending Polkit dialog no longer blocks listing, details, or other actions
+
+### Fixed
+
+- Service list no longer jumps back to the open service while scrolling
+- Refreshing the service list keeps the current scroll position
+
 ## [0.1.3] - 2026-07-17
 
 Packaging and branding fix so installed releases show the Systemd Hub logo.

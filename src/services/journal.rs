@@ -6,6 +6,8 @@
 use anyhow::{bail, Context, Result};
 use tokio::process::Command;
 
+use crate::models::{UnitId, UnitScope};
+
 /// A single log line from the journal.
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -16,20 +18,13 @@ pub struct JournalService;
 
 impl JournalService {
     /// Fetch the most recent `lines` log entries for `unit`.
-    pub async fn fetch_logs(unit: &str, lines: u32) -> Result<Vec<LogEntry>> {
-        if unit.is_empty() {
+    pub async fn fetch_logs(unit: &UnitId, lines: u32) -> Result<Vec<LogEntry>> {
+        if unit.name.is_empty() {
             bail!("unit name is empty");
         }
 
         let output = Command::new("journalctl")
-            .args([
-                "-u",
-                unit,
-                "--no-pager",
-                "-n",
-                &lines.to_string(),
-                "--output=short-iso",
-            ])
+            .args(journal_args(unit, lines))
             .output()
             .await
             .context("failed to spawn journalctl")?;
@@ -64,5 +59,39 @@ impl JournalService {
             .filter(|e| e.line.to_lowercase().contains(&q))
             .cloned()
             .collect()
+    }
+}
+
+fn journal_args(unit: &UnitId, lines: u32) -> Vec<String> {
+    let unit_flag = match unit.scope {
+        UnitScope::System => "-u",
+        UnitScope::User => "--user-unit",
+    };
+    vec![
+        unit_flag.into(),
+        unit.name.clone(),
+        "--no-pager".into(),
+        "-n".into(),
+        lines.to_string(),
+        "--output=short-iso".into(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_args_select_unit_by_scope() {
+        let mut unit = UnitId {
+            scope: UnitScope::System,
+            name: "dbus.service".into(),
+        };
+        assert_eq!(journal_args(&unit, 50)[..2], ["-u", "dbus.service"]);
+        unit.scope = UnitScope::User;
+        assert_eq!(
+            journal_args(&unit, 50)[..2],
+            ["--user-unit", "dbus.service"]
+        );
     }
 }

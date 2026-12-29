@@ -1,13 +1,6 @@
 //! Classify systemd units into UX categories for list filtering.
 
-use crate::models::UnitCategory;
-
-/// Whether the unit lives on the system manager or the user manager.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnitScope {
-    System,
-    User,
-}
+use crate::models::{UnitCategory, UnitScope};
 
 /// Classify a unit from file path, name, scope, and unit-file enable state.
 ///

@@ -1,5 +1,43 @@
 //! Systemd unit models.
 
+use std::fmt;
+
+/// Which systemd manager owns a unit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UnitScope {
+    /// The system manager (PID 1), on the system bus.
+    #[default]
+    System,
+    /// The current user's manager (`systemctl --user`), on the session bus.
+    User,
+}
+
+impl UnitScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::User => "User",
+        }
+    }
+}
+
+/// Identity of a unit. Names alone are ambiguous: `dbus.service`, for example,
+/// commonly exists on both the system and the user manager.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnitId {
+    pub scope: UnitScope,
+    pub name: String,
+}
+
+impl fmt::Display for UnitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.scope {
+            UnitScope::System => f.write_str(&self.name),
+            UnitScope::User => write!(f, "{} (user)", self.name),
+        }
+    }
+}
+
 /// UX category for filtering services in the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnitCategory {
@@ -52,6 +90,7 @@ impl UnitCategory {
 /// Summary row for the service list.
 #[derive(Debug, Clone)]
 pub struct UnitSummary {
+    pub scope: UnitScope,
     pub name: String,
     pub description: String,
     pub load_state: String,
@@ -80,6 +119,13 @@ pub enum StateTone {
 }
 
 impl UnitSummary {
+    pub fn id(&self) -> UnitId {
+        UnitId {
+            scope: self.scope,
+            name: self.name.clone(),
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.active_state == "active"
     }
@@ -137,6 +183,7 @@ impl UnitSummary {
 /// Full detail for the selected service.
 #[derive(Debug, Clone, Default)]
 pub struct UnitDetail {
+    pub scope: UnitScope,
     pub name: String,
     pub description: String,
     pub active_state: String,
@@ -148,6 +195,15 @@ pub struct UnitDetail {
     pub fragment_path: String,
     pub enabled_state: String,
     pub unit_path: String,
+}
+
+impl UnitDetail {
+    pub fn id(&self) -> UnitId {
+        UnitId {
+            scope: self.scope,
+            name: self.name.clone(),
+        }
+    }
 }
 
 /// Actions that can be performed on a unit.
@@ -215,6 +271,7 @@ mod tests {
 
     fn summary(active: &str, sub: &str, enabled: &str) -> UnitSummary {
         UnitSummary {
+            scope: UnitScope::System,
             name: "test.service".into(),
             description: "Test".into(),
             load_state: "loaded".into(),
@@ -273,6 +330,18 @@ mod tests {
             summary("inactive", "dead", "masked").enabled_state_tone(),
             StateTone::Error
         );
+    }
+
+    #[test]
+    fn ids_with_same_name_differ_by_scope() {
+        let system = summary("active", "running", "enabled");
+        let user = UnitSummary {
+            scope: UnitScope::User,
+            ..system.clone()
+        };
+        assert_ne!(system.id(), user.id());
+        assert_eq!(system.id().to_string(), "test.service");
+        assert_eq!(user.id().to_string(), "test.service (user)");
     }
 
     #[test]

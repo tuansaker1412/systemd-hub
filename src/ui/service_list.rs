@@ -11,7 +11,7 @@ use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::models::{StateTone, UnitCategory, UnitSummary};
+use crate::models::{StateTone, UnitCategory, UnitId, UnitSummary};
 use crate::ui::UnitObject;
 
 /// Active category chip: one category or All.
@@ -566,48 +566,54 @@ impl ServiceListPage {
 
     /// Replace the list contents.
     ///
-    /// When `select_name` is set, that unit is re-selected after rebuild so the
+    /// The scroll position is kept. When `select` is set, that unit is re-selected after rebuild so the
     /// highlight stays on the service whose detail panel is open.
-    pub fn set_units(&self, units: Vec<UnitSummary>, select_name: Option<&str>) {
+    pub fn set_units(&self, units: Vec<UnitSummary>, select: Option<&UnitId>) {
         self.suppress_selection.set(true);
-        self.store.remove_all();
         let count = units.len() as u32;
-        for unit in units {
-            self.store.append(&UnitObject::new(unit));
-        }
+        let scroll_offset = self.column_view.vadjustment().map(|adj| adj.value());
+        let rows: Vec<UnitObject> = units.into_iter().map(UnitObject::new).collect();
+        self.store.splice(0, self.store.n_items(), &rows);
         self.total_count.set(count);
         self.filter.changed(FilterChange::Different);
         self.refresh_status();
 
-        if let Some(name) = select_name {
-            let _ = self.select_by_name(name);
+        if let Some(id) = select {
+            let _ = self.select_by_id(id);
         } else {
             self.selection.set_selected(gtk::INVALID_LIST_POSITION);
         }
         self.suppress_selection.set(false);
+
+        // Replacing the rows resets the scroll position; keep the user's place.
+        if let (Some(adj), Some(offset)) = (self.column_view.vadjustment(), scroll_offset) {
+            adj.set_value(offset);
+        }
     }
 
     pub fn set_status(&self, text: &str) {
         self.status_label.set_label(text);
     }
 
-    /// Select (highlight) the row with the given unit name. Returns whether found.
-    pub fn select_by_name(&self, name: &str) -> bool {
+    /// Select (highlight) the row for the given unit. Returns whether found.
+    ///
+    /// Deliberately does not scroll: with `single_click_activate`, GTK selects rows
+    /// on hover, so the window restores the open unit's highlight while the user is
+    /// scrolling. Scrolling here would pull the list back to that unit.
+    pub fn select_by_id(&self, id: &UnitId) -> bool {
         let n = self.selection.n_items();
         for i in 0..n {
             let matches = self
                 .selection
                 .item(i)
                 .and_then(|o| o.downcast::<UnitObject>().ok())
-                .is_some_and(|u| u.name() == name);
+                .is_some_and(|u| u.id() == *id);
             if matches {
                 if self.selection.selected() != i {
                     self.suppress_selection.set(true);
                     self.selection.set_selected(i);
                     self.suppress_selection.set(false);
                 }
-                self.column_view
-                    .scroll_to(i, None, gtk::ListScrollFlags::NONE, None);
                 return true;
             }
         }

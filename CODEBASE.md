@@ -96,6 +96,7 @@ Enable/Disable gọi `EnableUnitFiles` hoặc `DisableUnitFiles`, sau đó reloa
 
 `src/models/unit.rs` chứa:
 
+- `UnitScope` / `UnitId`: scope (System/User) và định danh unit gồm scope + tên. Không so sánh unit chỉ bằng tên vì hai scope có thể trùng tên.
 - `UnitSummary`: dữ liệu cho từng dòng trong service list.
 - `UnitDetail`: dữ liệu đầy đủ cho service đang chọn.
 - `ServiceAction`: enum cho Start, Stop, Restart, Reload, Enable, Disable.
@@ -124,7 +125,7 @@ Các model nên giữ logic domain nhỏ, ví dụ `status_label()` hoặc `is_r
 | System | Vendor path (`/usr/lib`, `/lib`) + heuristic tên core OS |
 | Application | Vendor path nhưng không phải core (mặc định chip) |
 | Custom | `/etc/systemd/system`, `/usr/local/lib/systemd/...` |
-| User | User session scope (chip sẵn; list user bus có thể bổ sung) |
+| User | Unit từ user manager (session bus), kể cả unit do generator tạo |
 | Generated | `/run/systemd/generator*`, state `generated`/`transient` |
 
 Logic thuần trong `src/utils/unit_category.rs`; UI chỉ filter theo chip.
@@ -150,7 +151,7 @@ Yêu cầu hệ thống: Linux có systemd, Rust stable, GTK 4.12+, libadwaita 1
 - Luôn trả lỗi bằng `anyhow::Result` ở service/dbus layer.
 - Log lỗi quan trọng bằng `tracing`.
 - Giữ module nhỏ, tập trung đúng trách nhiệm.
-- Với tính năng liên quan quyền hệ thống, kiểm tra tác động Polkit và system bus.
+- Với tính năng liên quan quyền hệ thống, kiểm tra tác động Polkit và system bus. User services thường không hỏi mật khẩu.
 
 ## Điểm Cần Lưu Ý
 

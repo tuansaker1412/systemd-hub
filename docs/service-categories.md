@@ -9,7 +9,7 @@ Thêm phân loại unit systemd theo 5 nhóm UX, kèm **filter chips** trên tra
 | Applications (mặc định) | App cài thêm: nginx, docker, tailscale… | Vendor path + **không** thuộc core OS |
 | System | Core OS: systemd-*, dbus, NetworkManager, polkit… | Vendor path + core heuristics / package |
 | Custom | User/admin tự thêm | `/etc/systemd/system`, `/usr/local/...` |
-| User | Session user units | User D-Bus (`systemctl --user`) — reserved for follow-up |
+| User | Session user units | User manager qua session bus (`systemctl --user`) |
 | Generated | Unit sinh động | `/run/systemd/generator*`, state generated… |
 
 **Mặc định UI:** chip **Applications** bật; **Generated** ẩn (chỉ hiện khi chọn chip Generated hoặc All).
@@ -21,7 +21,8 @@ Thêm phân loại unit systemd theo 5 nhóm UX, kèm **filter chips** trên tra
 - `SystemdClient::list_services()` gọi `ListUnitFiles` → có đường dẫn unit file.
 - `UnitSummary` mang `unit_file_path` + `category`.
 - Classification thuộc **utils layer**; UI chỉ filter.
-- App hiện kết nối **system bus**; category `User` dành cho user session units (list user bus có thể bổ sung sau).
+- App kết nối cả **system bus** và **session bus**; mọi unit từ user manager (kể cả generated) thuộc category `User`.
+- Unit được định danh bằng `UnitId` (scope + tên) vì tên có thể trùng giữa hai scope.
 
 ### Ràng buộc
 
@@ -82,5 +83,4 @@ Status bar: filtered count with category label.
 ## Follow-ups
 
 1. Package index (dpkg/rpm) cho System vs App chính xác hơn.
-2. List user bus units → chip User có dữ liệu.
-3. Cột/badge Origin (tuỳ chọn).
+2. Cột/badge Origin (tuỳ chọn).

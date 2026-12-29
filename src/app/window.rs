@@ -9,8 +9,10 @@ use libadwaita::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
-use crate::models::{ServiceAction, UnitSummary};
-use crate::services::{JournalService, SettingsService, SystemInfoService, UnitService};
+use crate::models::{ServiceAction, UnitId, UnitSummary};
+use crate::services::{
+    JournalService, ServiceListing, SettingsService, SystemInfoService, UnitService,
+};
 use crate::ui::{
     AboutPage, DashboardPage, InspectorPage, ServicesView, SettingsPage, Sidebar, SidebarPage,
 };
@@ -49,7 +51,9 @@ mod imp {
         pub settings_page: RefCell<Option<SettingsPage>>,
         pub about_page: RefCell<Option<AboutPage>>,
         pub unit_service: RefCell<Option<UnitService>>,
-        pub selected_unit: RefCell<Option<String>>,
+        pub selected_unit: RefCell<Option<UnitId>>,
+        /// Last partial-listing warning shown, so refreshes do not repeat it.
+        pub list_warning: RefCell<Option<String>>,
         pub follow_source: RefCell<Option<SourceId>>,
         pub built: Cell<bool>,
     }
@@ -345,9 +349,14 @@ impl SystemdHubWindow {
             self,
             async move {
                 match rx.recv().await {
-                    Ok(Ok(units)) => {
+                    Ok(Ok(ServiceListing { units, warning })) => {
                         let count = units.len();
                         let imp = window.imp();
+                        let previous = imp.list_warning.replace(warning.clone());
+                        if let Some(warning) = warning.filter(|w| previous.as_ref() != Some(w)) {
+                            tracing::warn!(%warning, "partial service listing");
+                            window.toast(&warning);
+                        }
                         // Keep highlight on the unit that still has detail open.
                         let preserve = {
                             let open = imp.selected_unit.borrow().clone();
@@ -364,7 +373,7 @@ impl SystemdHubWindow {
                             }
                         };
                         if let Some(view) = imp.services_view.borrow().as_ref() {
-                            view.set_units(units, preserve.as_deref());
+                            view.set_units(units, preserve.as_ref());
                         }
                         tracing::info!(count, "loaded services");
                     }
@@ -390,7 +399,7 @@ impl SystemdHubWindow {
     /// is closed.
     fn on_unit_selected(&self, unit: Option<UnitSummary>) {
         let imp = self.imp();
-        let open_name = imp.selected_unit.borrow().clone();
+        let open_unit = imp.selected_unit.borrow().clone();
         let inspector_open = imp
             .services_view
             .borrow()
@@ -403,9 +412,9 @@ impl SystemdHubWindow {
                 if inspector_open {
                     // Selection was cleared (e.g. filter) while detail is open:
                     // restore highlight on the open unit when possible.
-                    if let Some(name) = open_name {
+                    if let Some(id) = open_unit {
                         if let Some(view) = imp.services_view.borrow().as_ref() {
-                            if view.select_unit(&name) {
+                            if view.select_unit(&id) {
                                 return;
                             }
                         }
@@ -417,8 +426,8 @@ impl SystemdHubWindow {
             }
             Some(summary) => {
                 if inspector_open {
-                    if let Some(open) = open_name.as_deref() {
-                        if summary.name != open {
+                    if let Some(open) = open_unit.as_ref() {
+                        if summary.id() != *open {
                             // Keep highlight locked to the unit shown in detail.
                             // Switching detail only happens via click activate.
                             if let Some(view) = imp.services_view.borrow().as_ref() {
@@ -430,7 +439,7 @@ impl SystemdHubWindow {
                     return;
                 }
                 // Panel closed: track highlight only until activate opens detail.
-                *imp.selected_unit.borrow_mut() = Some(summary.name);
+                *imp.selected_unit.borrow_mut() = Some(summary.id());
             }
         }
     }
@@ -438,16 +447,16 @@ impl SystemdHubWindow {
     /// Explicit row activate (single-click / Enter): open inspector + load detail.
     fn on_unit_activated(&self, unit: UnitSummary) {
         let imp = self.imp();
-        let name = unit.name;
-        *imp.selected_unit.borrow_mut() = Some(name.clone());
+        let id = unit.id();
+        *imp.selected_unit.borrow_mut() = Some(id.clone());
 
         if let Some(view) = imp.services_view.borrow().as_ref() {
-            view.open_details(&name);
-            view.detail().set_loading_name(&name);
+            view.open_details(&id);
+            view.detail().set_loading(&id);
             view.logs().clear();
         }
         self.set_follow_mode(false);
-        self.load_unit_detail(name);
+        self.load_unit_detail(id);
     }
 
     /// Close detail panel and clear list highlight.
@@ -485,16 +494,16 @@ impl SystemdHubWindow {
         }
     }
 
-    fn load_unit_detail(&self, name: String) {
+    fn load_unit_detail(&self, id: UnitId) {
         let imp = self.imp();
         let Some(service) = imp.unit_service.borrow().clone() else {
             return;
         };
 
         let (tx, rx) = async_channel::bounded(1);
-        let name_for_task = name.clone();
+        let id_for_task = id.clone();
         RUNTIME.spawn(async move {
-            let result = service.get_detail(&name_for_task).await;
+            let result = service.get_detail(&id_for_task).await;
             let _ = tx.send(result).await;
         });
 
@@ -505,7 +514,7 @@ impl SystemdHubWindow {
                 match rx.recv().await {
                     Ok(Ok(detail)) => {
                         let current = window.imp().selected_unit.borrow().clone();
-                        if current.as_deref() != Some(detail.name.as_str()) {
+                        if current != Some(detail.id()) {
                             return;
                         }
                         if let Some(view) = window.imp().services_view.borrow().as_ref() {
@@ -513,8 +522,8 @@ impl SystemdHubWindow {
                         }
                     }
                     Ok(Err(e)) => {
-                        tracing::error!(error = %e, unit = %name, "failed to load unit detail");
-                        window.toast(&format!("Failed to load {name}: {e}"));
+                        tracing::error!(error = %e, unit = %id, "failed to load unit detail");
+                        window.toast(&format!("Failed to load {id}: {e}"));
                     }
                     Err(_) => {}
                 }
@@ -524,7 +533,7 @@ impl SystemdHubWindow {
 
     fn perform_service_action(&self, action: ServiceAction) {
         let imp = self.imp();
-        let Some(name) = imp.selected_unit.borrow().clone() else {
+        let Some(id) = imp.selected_unit.borrow().clone() else {
             self.toast("No service selected");
             return;
         };
@@ -532,12 +541,12 @@ impl SystemdHubWindow {
             return;
         };
 
-        self.toast(&format!("{} {}…", action.label(), name));
+        self.toast(&format!("{} {}…", action.label(), id));
 
         let (tx, rx) = async_channel::bounded(1);
-        let name_for_task = name.clone();
+        let id_for_task = id.clone();
         RUNTIME.spawn(async move {
-            let result = service.perform_action(&name_for_task, action).await;
+            let result = service.perform_action(&id_for_task, action).await;
             let _ = tx.send(result).await;
         });
 
@@ -547,14 +556,14 @@ impl SystemdHubWindow {
             async move {
                 match rx.recv().await {
                     Ok(Ok(())) => {
-                        window.toast(&format!("{} succeeded for {}", action.label(), name));
+                        window.toast(&format!("{} succeeded for {}", action.label(), id));
                         glib::timeout_add_local_once(
                             Duration::from_millis(400),
                             clone!(
                                 #[weak]
                                 window,
                                 move || {
-                                    window.load_unit_detail(name.clone());
+                                    window.load_unit_detail(id.clone());
                                     window.refresh_services();
                                     let logs_open = window
                                         .imp()
@@ -574,13 +583,13 @@ impl SystemdHubWindow {
                         // {:#} includes the full anyhow cause chain (e.g. Polkit errors).
                         tracing::error!(
                             error = %format!("{e:#}"),
-                            unit = %name,
+                            unit = %id,
                             action = action.as_str(),
                             "action failed"
                         );
                         window.toast(&format!("{} failed: {e:#}", action.label()));
                         // Resync detail UI (e.g. Enabled switch) after a failed action.
-                        window.load_unit_detail(name.clone());
+                        window.load_unit_detail(id.clone());
                     }
                     Err(_) => {}
                 }
@@ -590,7 +599,7 @@ impl SystemdHubWindow {
 
     fn refresh_logs(&self) {
         let imp = self.imp();
-        let Some(name) = imp.selected_unit.borrow().clone() else {
+        let Some(id) = imp.selected_unit.borrow().clone() else {
             if let Some(view) = imp.services_view.borrow().as_ref() {
                 view.logs().clear();
             }
@@ -613,9 +622,9 @@ impl SystemdHubWindow {
         }
 
         let (tx, rx) = async_channel::bounded(1);
-        let name_for_task = name.clone();
+        let id_for_task = id.clone();
         RUNTIME.spawn(async move {
-            let result = JournalService::fetch_logs(&name_for_task, 200).await;
+            let result = JournalService::fetch_logs(&id_for_task, 200).await;
             let _ = tx.send(result).await;
         });
 
@@ -626,7 +635,7 @@ impl SystemdHubWindow {
                 match rx.recv().await {
                     Ok(Ok(entries)) => {
                         let current = window.imp().selected_unit.borrow().clone();
-                        if current.as_deref() != Some(name.as_str()) {
+                        if current.as_ref() != Some(&id) {
                             return;
                         }
                         if let Some(view) = window.imp().services_view.borrow().as_ref() {
@@ -637,7 +646,7 @@ impl SystemdHubWindow {
                         }
                     }
                     Ok(Err(e)) => {
-                        tracing::error!(error = %e, unit = %name, "failed to load logs");
+                        tracing::error!(error = %e, unit = %id, "failed to load logs");
                         if let Some(view) = window.imp().services_view.borrow().as_ref() {
                             view.logs().set_status(&format!("Error: {e}"));
                         }

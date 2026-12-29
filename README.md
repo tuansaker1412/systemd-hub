@@ -40,6 +40,7 @@ The app talks to systemd over D-Bus (`org.freedesktop.systemd1`) instead of spaw
 |---------|--------|
 | System dashboard (hostname, OS, kernel, uptime) | ✅ |
 | Service list for loaded `.service` units | ✅ |
+| System and user (`systemctl --user`) services | ✅ |
 | Search, sort, and refresh | ✅ |
 | Service detail panel (ActiveState, SubState, PID, memory, ExecStart, unit file) | ✅ |
 | Start / Stop / Restart / Reload | ✅ |
@@ -208,7 +209,7 @@ scripts/           # packaging helpers
 Important rules:
 
 - The UI never calls D-Bus directly.
-- Service lifecycle actions go through `src/services/` → `src/dbus/` over the system bus.
+- Service lifecycle actions go through `src/services/` → `src/dbus/` over the system bus, or the session bus for user services.
 - Blocking work runs on a shared Tokio runtime; UI updates return to the GLib main loop.
 - Log reading uses `journalctl` (MVP exception for journal access).
 
@@ -256,7 +257,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes. Latest: **v0.1.3**.
 
 ## ⚠ Notes
 
-- Privileged service actions may trigger **Polkit** authentication on the system bus.
+- Privileged service actions may trigger **Polkit** authentication on the system bus. User services normally do not, so actions on them take effect immediately.
 - Journal output and unit metadata can contain sensitive information — be careful with logs, screenshots, and test fixtures.
 - Theme preference (System / Light / Dark) is configurable in **Settings** and stored under `~/.config/systemd-hub/settings`.
 

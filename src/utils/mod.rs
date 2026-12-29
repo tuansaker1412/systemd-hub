@@ -2,7 +2,7 @@
 
 mod unit_category;
 
-pub use unit_category::{classify_unit, UnitScope};
+pub use unit_category::classify_unit;
 
 /// Format a byte count into a human-readable string.
 pub fn format_bytes(bytes: u64) -> String {

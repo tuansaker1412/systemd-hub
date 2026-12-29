@@ -1,58 +1,156 @@
 //! Unit listing, detail, and lifecycle actions via the D-Bus layer.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::dbus::SystemdClient;
-use crate::models::{ServiceAction, UnitDetail, UnitSummary};
+use crate::models::{ServiceAction, UnitDetail, UnitId, UnitScope, UnitSummary};
+
+type ClientSlot = Arc<Mutex<Option<SystemdClient>>>;
+
+/// Services from every reachable manager.
+#[derive(Debug)]
+pub struct ServiceListing {
+    pub units: Vec<UnitSummary>,
+    /// Set when one manager could not be listed; `units` then holds the other's.
+    pub warning: Option<String>,
+}
 
 /// Service-layer façade for systemd unit operations.
 ///
-/// Holds a shared D-Bus client. Methods are async and must not be awaited
-/// on the GTK main thread without offloading.
-#[derive(Clone)]
+/// Holds one shared D-Bus client per scope. Methods are async and must not be
+/// awaited on the GTK main thread without offloading.
+#[derive(Clone, Default)]
 pub struct UnitService {
-    client: Arc<Mutex<Option<SystemdClient>>>,
+    system: ClientSlot,
+    user: ClientSlot,
 }
 
 impl UnitService {
     pub fn new() -> Self {
-        Self {
-            client: Arc::new(Mutex::new(None)),
+        Self::default()
+    }
+
+    /// Connected client for `scope`, cloned out so the lock is not held during
+    /// calls: an action waiting on a Polkit dialog must not block other requests.
+    async fn client(&self, scope: UnitScope) -> Result<SystemdClient> {
+        let slot = match scope {
+            UnitScope::System => &self.system,
+            UnitScope::User => &self.user,
+        };
+        let mut guard = slot.lock().await;
+        if let Some(client) = guard.as_ref() {
+            return Ok(client.clone());
         }
+        let client = SystemdClient::connect(scope).await?;
+        *guard = Some(client.clone());
+        Ok(client)
     }
 
-    async fn client(&self) -> Result<tokio::sync::MutexGuard<'_, Option<SystemdClient>>> {
-        let mut guard = self.client.lock().await;
-        if guard.is_none() {
-            let c = SystemdClient::connect().await?;
-            *guard = Some(c);
-        }
-        Ok(guard)
+    async fn list_scope(&self, scope: UnitScope) -> Result<Vec<UnitSummary>> {
+        self.client(scope).await?.list_services().await
     }
 
-    pub async fn list_services(&self) -> Result<Vec<UnitSummary>> {
-        let guard = self.client().await?;
-        let client = guard.as_ref().expect("client just connected");
-        client.list_services().await
+    /// List system and user services. Fails only when both managers fail.
+    pub async fn list_services(&self) -> Result<ServiceListing> {
+        let (system, user) = tokio::join!(
+            self.list_scope(UnitScope::System),
+            self.list_scope(UnitScope::User)
+        );
+        combine_listings(system, user)
     }
 
-    pub async fn get_detail(&self, name: &str) -> Result<UnitDetail> {
-        let guard = self.client().await?;
-        let client = guard.as_ref().expect("client just connected");
-        client.get_unit_detail(name).await
+    pub async fn get_detail(&self, unit: &UnitId) -> Result<UnitDetail> {
+        let client = self.client(unit.scope).await?;
+        client.get_unit_detail(&unit.name).await
     }
 
-    pub async fn perform_action(&self, name: &str, action: ServiceAction) -> Result<()> {
-        let guard = self.client().await?;
-        let client = guard.as_ref().expect("client just connected");
-        client.perform_action(name, action).await
+    pub async fn perform_action(&self, unit: &UnitId, action: ServiceAction) -> Result<()> {
+        let client = self.client(unit.scope).await?;
+        client.perform_action(&unit.name, action).await
     }
 }
 
-impl Default for UnitService {
-    fn default() -> Self {
-        Self::new()
+fn combine_listings(
+    system: Result<Vec<UnitSummary>>,
+    user: Result<Vec<UnitSummary>>,
+) -> Result<ServiceListing> {
+    let (mut units, warning) = match (system, user) {
+        (Ok(mut system), Ok(user)) => {
+            system.extend(user);
+            (system, None)
+        }
+        (Ok(system), Err(e)) => (system, Some(format!("User services unavailable: {e:#}"))),
+        (Err(e), Ok(user)) => (user, Some(format!("System services unavailable: {e:#}"))),
+        (Err(system), Err(user)) => bail!("system: {system:#}; user: {user:#}"),
+    };
+    units.sort_by_cached_key(|u| (u.name.to_lowercase(), u.scope));
+    Ok(ServiceListing { units, warning })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::UnitCategory;
+    use anyhow::anyhow;
+
+    fn unit(scope: UnitScope, name: &str) -> UnitSummary {
+        UnitSummary {
+            scope,
+            name: name.into(),
+            description: String::new(),
+            load_state: "loaded".into(),
+            active_state: "active".into(),
+            sub_state: "running".into(),
+            unit_path: String::new(),
+            enabled_state: "enabled".into(),
+            unit_file_path: String::new(),
+            category: UnitCategory::System,
+        }
+    }
+
+    #[test]
+    fn keeps_same_named_units_from_both_scopes() {
+        let listing = combine_listings(
+            Ok(vec![unit(UnitScope::System, "dbus.service")]),
+            Ok(vec![
+                unit(UnitScope::User, "dbus.service"),
+                unit(UnitScope::User, "a.service"),
+            ]),
+        )
+        .unwrap();
+        let ids: Vec<String> = listing.units.iter().map(|u| u.id().to_string()).collect();
+        assert_eq!(
+            ids,
+            ["a.service (user)", "dbus.service", "dbus.service (user)"]
+        );
+        assert!(listing.warning.is_none());
+    }
+
+    #[test]
+    fn one_failed_scope_still_lists_the_other() {
+        let listing = combine_listings(
+            Ok(vec![unit(UnitScope::System, "dbus.service")]),
+            Err(anyhow!("no session bus")),
+        )
+        .unwrap();
+        assert_eq!(listing.units.len(), 1);
+        assert!(listing.warning.unwrap().contains("no session bus"));
+
+        let listing = combine_listings(
+            Err(anyhow!("no system bus")),
+            Ok(vec![unit(UnitScope::User, "dbus.service")]),
+        )
+        .unwrap();
+        assert_eq!(listing.units.len(), 1);
+        assert!(listing.warning.unwrap().contains("no system bus"));
+    }
+
+    #[test]
+    fn fails_when_both_scopes_fail() {
+        let err = combine_listings(Err(anyhow!("one")), Err(anyhow!("two"))).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("one") && text.contains("two"));
     }
 }

@@ -6,8 +6,8 @@ use zbus::proxy::MethodFlags;
 use zbus::zvariant::{DynamicType, OwnedObjectPath};
 use zbus::Connection;
 
-use crate::models::{ServiceAction, UnitDetail, UnitSummary};
-use crate::utils::{classify_unit, UnitScope};
+use crate::models::{ServiceAction, UnitDetail, UnitScope, UnitSummary};
+use crate::utils::classify_unit;
 
 /// Tuple returned by Manager.ListUnits.
 type UnitTuple = (
@@ -92,17 +92,26 @@ trait Service {
     fn exec_start(&self) -> zbus::fdo::Result<Vec<ExecStartEntry>>;
 }
 
-/// Thin async client around the systemd manager on the system bus.
+/// Thin async client around one systemd manager (system or user).
+///
+/// Cloning is cheap: clones share the same D-Bus connection.
+#[derive(Clone)]
 pub struct SystemdClient {
     connection: Connection,
+    scope: UnitScope,
 }
 
 impl SystemdClient {
-    pub async fn connect() -> Result<Self> {
-        let connection = Connection::system()
-            .await
-            .context("failed to connect to the system D-Bus")?;
-        Ok(Self { connection })
+    pub async fn connect(scope: UnitScope) -> Result<Self> {
+        let connection = match scope {
+            UnitScope::System => Connection::system()
+                .await
+                .context("failed to connect to the system D-Bus")?,
+            UnitScope::User => Connection::session()
+                .await
+                .context("failed to connect to the session D-Bus")?,
+        };
+        Ok(Self { connection, scope })
     }
 
     /// List installed `.service` units (loaded + unit files).
@@ -126,92 +135,7 @@ impl SystemdClient {
             }
         };
 
-        let mut by_name: std::collections::HashMap<String, UnitSummary> =
-            std::collections::HashMap::new();
-
-        // 1) All installed .service unit files (includes disabled / not loaded).
-        for (path, enabled_state) in unit_files {
-            let Some(name) = path.rsplit('/').next().map(str::to_string) else {
-                continue;
-            };
-            if !name.ends_with(".service") {
-                continue;
-            }
-            // Template definitions (foo@.service), not concrete instances.
-            if name.ends_with("@.service") {
-                continue;
-            }
-            let category = classify_unit(&path, &name, UnitScope::System, enabled_state.as_str());
-            by_name.insert(
-                name.clone(),
-                UnitSummary {
-                    name,
-                    description: String::new(),
-                    load_state: "not-found".into(),
-                    active_state: "inactive".into(),
-                    sub_state: "dead".into(),
-                    unit_path: String::new(),
-                    enabled_state,
-                    unit_file_path: path,
-                    category,
-                },
-            );
-        }
-
-        // 2) Overlay live state from loaded units (running, failed, recently used, …).
-        for (name, description, load_state, active_state, sub_state, _following, unit_path, ..) in
-            units
-        {
-            if !name.ends_with(".service") {
-                continue;
-            }
-
-            let existing = by_name.get(&name);
-            let enabled_state = existing
-                .map(|s| s.enabled_state.clone())
-                .unwrap_or_else(|| "unknown".into());
-            let unit_file_path = existing
-                .map(|s| s.unit_file_path.clone())
-                .unwrap_or_default();
-            let category = classify_unit(
-                &unit_file_path,
-                &name,
-                UnitScope::System,
-                enabled_state.as_str(),
-            );
-
-            by_name.insert(
-                name.clone(),
-                UnitSummary {
-                    name,
-                    description,
-                    load_state,
-                    active_state,
-                    sub_state,
-                    unit_path: unit_path.to_string(),
-                    enabled_state,
-                    unit_file_path,
-                    category,
-                },
-            );
-        }
-
-        // Prefer a clearer load_state label for unit-file-only rows; reclassify if needed.
-        for summary in by_name.values_mut() {
-            if summary.unit_path.is_empty() && summary.load_state == "not-found" {
-                summary.load_state = "unloaded".into();
-            }
-            summary.category = classify_unit(
-                &summary.unit_file_path,
-                &summary.name,
-                UnitScope::System,
-                summary.enabled_state.as_str(),
-            );
-        }
-
-        let mut services: Vec<UnitSummary> = by_name.into_values().collect();
-        services.sort_by_key(|a| a.name.to_lowercase());
-        Ok(services)
+        Ok(merge_units(self.scope, unit_files, units))
     }
 
     /// Fetch detailed properties for a single unit.
@@ -276,6 +200,7 @@ impl SystemdClient {
             .unwrap_or_else(|_| "unknown".into());
 
         Ok(UnitDetail {
+            scope: self.scope,
             name: name.to_string(),
             description,
             active_state,
@@ -307,6 +232,7 @@ impl SystemdClient {
     /// | Enabled switch on       | `Enable`        | `EnableUnitFiles` + `Reload`             |
     /// | Enabled switch off      | `Disable`       | `DisableUnitFiles` + `Reload`            |
     ///
+    /// The user manager normally needs no authorization; the flag is harmless there.
     /// Read-only UI (list, detail, logs/journal) does not need this flag.
     pub async fn perform_action(&self, name: &str, action: ServiceAction) -> Result<()> {
         let manager = ManagerProxy::new(&self.connection)
@@ -376,6 +302,96 @@ impl SystemdClient {
     }
 }
 
+/// Merge installed unit files with loaded units into one row per service.
+fn merge_units(
+    scope: UnitScope,
+    unit_files: Vec<(String, String)>,
+    units: Vec<UnitTuple>,
+) -> Vec<UnitSummary> {
+    let mut by_name: std::collections::HashMap<String, UnitSummary> =
+        std::collections::HashMap::new();
+
+    // 1) All installed .service unit files (includes disabled / not loaded).
+    for (path, enabled_state) in unit_files {
+        let Some(name) = path.rsplit('/').next().map(str::to_string) else {
+            continue;
+        };
+        if !name.ends_with(".service") {
+            continue;
+        }
+        // Template definitions (foo@.service), not concrete instances.
+        if name.ends_with("@.service") {
+            continue;
+        }
+        let category = classify_unit(&path, &name, scope, enabled_state.as_str());
+        by_name.insert(
+            name.clone(),
+            UnitSummary {
+                scope,
+                name,
+                description: String::new(),
+                load_state: "not-found".into(),
+                active_state: "inactive".into(),
+                sub_state: "dead".into(),
+                unit_path: String::new(),
+                enabled_state,
+                unit_file_path: path,
+                category,
+            },
+        );
+    }
+
+    // 2) Overlay live state from loaded units (running, failed, recently used, …).
+    for (name, description, load_state, active_state, sub_state, _following, unit_path, ..) in units
+    {
+        if !name.ends_with(".service") {
+            continue;
+        }
+
+        let existing = by_name.get(&name);
+        let enabled_state = existing
+            .map(|s| s.enabled_state.clone())
+            .unwrap_or_else(|| "unknown".into());
+        let unit_file_path = existing
+            .map(|s| s.unit_file_path.clone())
+            .unwrap_or_default();
+        let category = classify_unit(&unit_file_path, &name, scope, enabled_state.as_str());
+
+        by_name.insert(
+            name.clone(),
+            UnitSummary {
+                scope,
+                name,
+                description,
+                load_state,
+                active_state,
+                sub_state,
+                unit_path: unit_path.to_string(),
+                enabled_state,
+                unit_file_path,
+                category,
+            },
+        );
+    }
+
+    // Prefer a clearer load_state label for unit-file-only rows; reclassify if needed.
+    for summary in by_name.values_mut() {
+        if summary.unit_path.is_empty() && summary.load_state == "not-found" {
+            summary.load_state = "unloaded".into();
+        }
+        summary.category = classify_unit(
+            &summary.unit_file_path,
+            &summary.name,
+            scope,
+            summary.enabled_state.as_str(),
+        );
+    }
+
+    let mut services: Vec<UnitSummary> = by_name.into_values().collect();
+    services.sort_by_key(|a| a.name.to_lowercase());
+    services
+}
+
 /// Call a Manager method with interactive Polkit authorization allowed.
 ///
 /// Without `AllowInteractiveAuth`, privileged calls fail immediately with
@@ -395,4 +411,83 @@ where
         .await
         .with_context(|| format!("D-Bus {method} call failed"))?
         .with_context(|| format!("D-Bus {method} returned no reply"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::UnitCategory;
+
+    fn loaded(name: &str) -> UnitTuple {
+        let path = OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/x").unwrap();
+        (
+            name.into(),
+            "Description".into(),
+            "loaded".into(),
+            "active".into(),
+            "running".into(),
+            String::new(),
+            path.clone(),
+            0,
+            String::new(),
+            path,
+        )
+    }
+
+    fn file(path: &str) -> (String, String) {
+        (path.into(), "enabled".into())
+    }
+
+    #[test]
+    fn merges_live_state_onto_unit_files() {
+        let merged = merge_units(
+            UnitScope::System,
+            vec![
+                file("/usr/lib/systemd/system/nginx.service"),
+                file("/usr/lib/systemd/system/apache2.service"),
+            ],
+            vec![loaded("nginx.service")],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].name, "apache2.service");
+        assert_eq!(merged[0].load_state, "unloaded");
+        assert_eq!(merged[0].active_state, "inactive");
+        assert_eq!(merged[1].active_state, "active");
+        assert_eq!(merged[1].enabled_state, "enabled");
+        assert_eq!(
+            merged[1].unit_file_path,
+            "/usr/lib/systemd/system/nginx.service"
+        );
+    }
+
+    #[test]
+    fn skips_templates_and_other_unit_types() {
+        let merged = merge_units(
+            UnitScope::System,
+            vec![
+                file("/usr/lib/systemd/system/getty@.service"),
+                file("/usr/lib/systemd/system/dbus.socket"),
+            ],
+            vec![loaded("dbus.socket"), loaded("getty@tty1.service")],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "getty@tty1.service");
+    }
+
+    #[test]
+    fn user_units_carry_user_scope_and_category() {
+        let merged = merge_units(
+            UnitScope::User,
+            vec![
+                file("/usr/lib/systemd/user/dbus.service"),
+                file("/run/user/1000/systemd/generator.late/app-x@autostart.service"),
+            ],
+            vec![loaded("dbus.service")],
+        );
+        assert_eq!(merged.len(), 2);
+        for unit in merged {
+            assert_eq!(unit.scope, UnitScope::User);
+            assert_eq!(unit.category, UnitCategory::User);
+        }
+    }
 }

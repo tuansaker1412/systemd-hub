@@ -5,7 +5,7 @@ use gtk4::glib;
 use gtk4::subclass::prelude::*;
 use std::cell::RefCell;
 
-use crate::models::{UnitCategory, UnitSummary};
+use crate::models::{UnitCategory, UnitId, UnitSummary};
 
 mod imp {
     use super::*;
@@ -42,6 +42,10 @@ impl UnitObject {
             .as_ref()
             .expect("UnitObject data missing")
             .clone()
+    }
+
+    pub fn id(&self) -> UnitId {
+        self.summary().id()
     }
 
     pub fn name(&self) -> String {

@@ -7,7 +7,7 @@ use libadwaita::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::models::{ServiceAction, StateTone, UnitDetail};
+use crate::models::{ServiceAction, StateTone, UnitDetail, UnitId, UnitScope};
 use crate::utils::format_bytes;
 
 type EnableHandlers = Rc<RefCell<Vec<Box<dyn Fn(bool)>>>>;
@@ -64,8 +64,11 @@ fn active_state_tone(active_state: &str) -> StateTone {
 }
 
 /// Friendly subtitle for the Enabled switch.
-fn enabled_subtitle(state: &str) -> String {
+fn enabled_subtitle(state: &str, scope: UnitScope) -> String {
     match state {
+        "enabled" if scope == UnitScope::User => "Starts automatically at login".into(),
+        "enabled-runtime" if scope == UnitScope::User => "Enabled until you log out".into(),
+        "disabled" if scope == UnitScope::User => "Does not start at login".into(),
         "enabled" => "Starts automatically at boot".into(),
         "enabled-runtime" => "Enabled until next reboot".into(),
         "disabled" => "Does not start at boot".into(),
@@ -77,6 +80,13 @@ fn enabled_subtitle(state: &str) -> String {
         "alias" => "Alias of another unit".into(),
         "" => "—".into(),
         other => other.to_string(),
+    }
+}
+
+fn enabled_tooltip(scope: UnitScope) -> &'static str {
+    match scope {
+        UnitScope::System => "When on, the service is enabled to start automatically at boot",
+        UnitScope::User => "When on, the service is enabled to start automatically at login",
     }
 }
 
@@ -99,6 +109,7 @@ pub struct ServiceDetailPage {
     description: Label,
     status_icon: Image,
     status_label: Label,
+    scope: Label,
     active_state: Label,
     sub_state: Label,
     main_pid: Label,
@@ -245,6 +256,7 @@ impl ServiceDetailPage {
         group.set_title("Details");
         group.set_description(Some("Runtime state and unit file information"));
 
+        let scope = Self::value_label();
         let active_state = Self::value_label();
         let sub_state = Self::value_label();
         let main_pid = Self::value_label();
@@ -258,10 +270,9 @@ impl ServiceDetailPage {
             .active(false)
             .sensitive(false)
             .build();
-        enabled_row.set_tooltip_text(Some(
-            "When on, the service is enabled to start automatically at boot",
-        ));
+        enabled_row.set_tooltip_text(Some(enabled_tooltip(UnitScope::System)));
 
+        group.add(&Self::row("Scope", &scope));
         group.add(&Self::row("Active State", &active_state));
         group.add(&Self::row("Sub State", &sub_state));
         group.add(&Self::row("Main PID", &main_pid));
@@ -307,6 +318,7 @@ impl ServiceDetailPage {
             description,
             status_icon,
             status_label,
+            scope,
             active_state,
             sub_state,
             main_pid,
@@ -350,6 +362,7 @@ impl ServiceDetailPage {
         self.stack.set_visible_child_name("detail");
         self.title.set_label(&detail.name);
         self.description.set_label(&detail.description);
+        self.set_scope(detail.scope);
         self.active_state.set_label(&detail.active_state);
         self.sub_state.set_label(&detail.sub_state);
         self.main_pid.set_label(&if detail.main_pid == 0 {
@@ -381,7 +394,7 @@ impl ServiceDetailPage {
         self.set_enabled_switch(
             unit_is_enabled(state),
             unit_enable_can_toggle(state),
-            &enabled_subtitle(state),
+            &enabled_subtitle(state, detail.scope),
         );
 
         // Lifecycle action sensitivity + contextual tooltips.
@@ -389,9 +402,16 @@ impl ServiceDetailPage {
         self.update_action_buttons(running);
     }
 
-    pub fn set_loading_name(&self, name: &str) {
+    fn set_scope(&self, scope: UnitScope) {
+        self.scope.set_label(scope.label());
+        self.enabled_row
+            .set_tooltip_text(Some(enabled_tooltip(scope)));
+    }
+
+    pub fn set_loading(&self, unit: &UnitId) {
         self.stack.set_visible_child_name("detail");
-        self.title.set_label(name);
+        self.title.set_label(&unit.name);
+        self.set_scope(unit.scope);
         self.description.set_label("Loading…");
         self.set_status_chip("Loading…", "content-loading-symbolic", StateTone::Warning);
         self.set_enabled_switch(false, false, "Loading…");
@@ -473,7 +493,7 @@ impl Default for ServiceDetailPage {
 #[cfg(test)]
 mod tests {
     use super::{enabled_subtitle, unit_enable_can_toggle, unit_is_enabled};
-    use crate::models::ServiceAction;
+    use crate::models::{ServiceAction, UnitScope};
 
     #[test]
     fn enabled_states_map_to_switch() {
@@ -497,9 +517,17 @@ mod tests {
 
     #[test]
     fn enabled_subtitles_are_human_readable() {
-        assert!(enabled_subtitle("enabled").contains("boot"));
-        assert!(enabled_subtitle("disabled").contains("Does not"));
-        assert!(enabled_subtitle("masked").contains("Masked"));
+        assert!(enabled_subtitle("enabled", UnitScope::System).contains("boot"));
+        assert!(enabled_subtitle("disabled", UnitScope::System).contains("Does not"));
+        assert!(enabled_subtitle("masked", UnitScope::System).contains("Masked"));
+    }
+
+    #[test]
+    fn user_scope_subtitles_refer_to_login() {
+        for state in ["enabled", "disabled"] {
+            assert!(enabled_subtitle(state, UnitScope::User).contains("login"));
+        }
+        assert!(enabled_subtitle("masked", UnitScope::User).contains("Masked"));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use libadwaita as adw;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::models::UnitSummary;
+use crate::models::{UnitId, UnitSummary};
 use crate::ui::services::inspector::{InspectorPage, ServiceInspector};
 use crate::ui::{LogViewer, ServiceDetailPage, ServiceListPage};
 
@@ -79,8 +79,8 @@ impl ServicesView {
         &self.inspector
     }
 
-    pub fn set_units(&self, units: Vec<UnitSummary>, select_name: Option<&str>) {
-        self.list.set_units(units, select_name);
+    pub fn set_units(&self, units: Vec<UnitSummary>, select: Option<&UnitId>) {
+        self.list.set_units(units, select);
     }
 
     pub fn set_status(&self, text: &str) {
@@ -91,17 +91,17 @@ impl ServicesView {
         self.list.selected_unit()
     }
 
-    /// Highlight `name` in the list (open detail / restore after refresh).
-    pub fn select_unit(&self, name: &str) -> bool {
-        self.list.select_by_name(name)
+    /// Highlight `id` in the list (open detail / restore after refresh).
+    pub fn select_unit(&self, id: &UnitId) -> bool {
+        self.list.select_by_id(id)
     }
 
-    /// Reveal inspector on the Details tab and keep `name` highlighted.
-    pub fn open_details(&self, name: &str) {
+    /// Reveal inspector on the Details tab and keep `id` highlighted.
+    pub fn open_details(&self, id: &UnitId) {
         self.has_selection.set(true);
         self.inspector.show_details();
         self.widget.set_show_sidebar(true);
-        let _ = self.list.select_by_name(name);
+        let _ = self.list.select_by_id(id);
     }
 
     /// Hide inspector; list becomes full width.
