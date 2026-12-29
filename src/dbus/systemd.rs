@@ -1,12 +1,17 @@
 //! zbus client for org.freedesktop.systemd1.
 
 use anyhow::{Context, Result};
+use std::collections::HashMap;
+use zbus::names::InterfaceName;
 use zbus::proxy;
 use zbus::proxy::{CacheProperties, MethodFlags};
 use zbus::zvariant::{DynamicType, OwnedObjectPath};
 use zbus::Connection;
 
-use crate::models::{ServiceAction, UnitDetail, UnitKind, UnitProps, UnitScope, UnitSummary};
+use crate::models::{
+    is_relation_property, RelationProperties, ServiceAction, UnitDetail, UnitKind, UnitProps,
+    UnitScope, UnitSummary,
+};
 use crate::utils::{classify_unit, format_duration, next_elapse, timestamp};
 
 /// Tuple returned by Manager.ListUnits.
@@ -389,6 +394,38 @@ impl SystemdClient {
         })
     }
 
+    /// Names of related units, for every relation the app looks at.
+    pub async fn unit_relations(&self, name: &str) -> Result<RelationProperties> {
+        let manager = ManagerProxy::new(&self.connection)
+            .await
+            .context("failed to create Manager proxy")?;
+        let path = load_path(&manager, name).await?;
+        // One GetAll instead of a round trip per relation.
+        let properties = zbus::fdo::PropertiesProxy::builder(&self.connection)
+            .destination("org.freedesktop.systemd1")?
+            .path(path)?
+            .build()
+            .await
+            .context("failed to create Properties proxy")?
+            .get_all(InterfaceName::try_from("org.freedesktop.systemd1.Unit")?.into())
+            .await
+            .with_context(|| format!("reading the relations of {name} failed"))?;
+        properties
+            .into_iter()
+            .filter(|(property, _)| is_relation_property(property))
+            .map(|(property, value)| Ok((property, Vec::<String>::try_from(value)?)))
+            .collect()
+    }
+
+    /// ActiveState of every loaded unit, by name.
+    pub async fn active_states(&self) -> Result<HashMap<String, String>> {
+        let manager = ManagerProxy::new(&self.connection)
+            .await
+            .context("failed to create Manager proxy")?;
+        let units = manager.list_units().await.context("ListUnits failed")?;
+        Ok(units.into_iter().map(|unit| (unit.0, unit.3)).collect())
+    }
+
     /// `daemon-reload`, needed after unit files change.
     pub async fn reload_daemon(&self) -> Result<()> {
         let manager = ManagerProxy::new(&self.connection)
@@ -502,8 +539,7 @@ fn merge_units(
     unit_files: Vec<(String, String)>,
     units: Vec<UnitTuple>,
 ) -> Vec<UnitSummary> {
-    let mut by_name: std::collections::HashMap<String, UnitSummary> =
-        std::collections::HashMap::new();
+    let mut by_name: HashMap<String, UnitSummary> = HashMap::new();
 
     let template_suffix = format!("@.{}", kind.suffix());
 

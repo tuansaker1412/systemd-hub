@@ -1,10 +1,12 @@
 //! Shared helpers.
 
 mod critical;
+mod graph_layout;
 mod timers;
 mod unit_category;
 
 pub use critical::needs_confirmation;
+pub use graph_layout::{fold, graph_layout, GraphLayout, Point, NODE_HEIGHT, NODE_WIDTH};
 pub use timers::{format_timestamp, next_elapse, relative_time, timestamp};
 pub use unit_category::classify_unit;
 

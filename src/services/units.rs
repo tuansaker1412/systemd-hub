@@ -6,7 +6,9 @@ use tokio::sync::Mutex;
 
 use super::unit_files::{self, EditTarget, UnitFiles};
 use crate::dbus::SystemdClient;
-use crate::models::{ServiceAction, UnitDetail, UnitId, UnitKind, UnitScope, UnitSummary};
+use crate::models::{
+    DependencyMap, ServiceAction, StopWalk, UnitDetail, UnitId, UnitKind, UnitScope, UnitSummary,
+};
 
 type ClientSlot = Arc<Mutex<Option<SystemdClient>>>;
 
@@ -70,6 +72,26 @@ impl UnitService {
     pub async fn perform_action(&self, unit: &UnitId, action: ServiceAction) -> Result<()> {
         let client = self.client(unit.scope).await?;
         client.perform_action(&unit.name, action).await
+    }
+
+    /// Units directly related to `unit`, with their current state.
+    pub async fn dependencies(&self, unit: &UnitId) -> Result<DependencyMap> {
+        let client = self.client(unit.scope).await?;
+        let relations = client.unit_relations(&unit.name).await?;
+        // Read after the relations: that may have loaded the unit.
+        let states = client.active_states().await?;
+        Ok(DependencyMap::new(unit.clone(), &relations, &states))
+    }
+
+    /// Running units that systemd stops or restarts along with `unit`.
+    pub async fn stop_impact(&self, unit: &UnitId) -> Result<Vec<String>> {
+        let client = self.client(unit.scope).await?;
+        let mut walk = StopWalk::new(&unit.name);
+        while let Some(name) = walk.next_unit() {
+            walk.expand(&client.unit_relations(&name).await?);
+        }
+        let states = client.active_states().await?;
+        Ok(walk.running(&unit.name, &states))
     }
 
     /// Read the unit's file, its drop-ins and where edits would go.
