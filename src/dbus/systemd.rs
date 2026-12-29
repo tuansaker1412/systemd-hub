@@ -407,7 +407,7 @@ impl SystemdClient {
             .build()
             .await
             .context("failed to create Properties proxy")?
-            .get_all(InterfaceName::try_from("org.freedesktop.systemd1.Unit")?.into())
+            .get_all(InterfaceName::try_from("org.freedesktop.systemd1.Unit")?)
             .await
             .with_context(|| format!("reading the relations of {name} failed"))?;
         properties

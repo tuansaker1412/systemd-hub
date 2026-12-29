@@ -14,8 +14,8 @@ use crate::services::{
     JournalService, SettingsService, SystemInfoService, UnitFiles, UnitListing, UnitService,
 };
 use crate::ui::{
-    AboutPage, DashboardPage, InspectorPage, ServicesView, SettingsPage, Sidebar, SidebarPage,
-    UnitFilePage,
+    AboutPage, DashboardPage, DependencyGraph, InspectorPage, ServicesView, SettingsPage, Sidebar,
+    SidebarPage, UnitFilePage,
 };
 use crate::utils::needs_confirmation;
 use crate::RUNTIME;
@@ -55,6 +55,7 @@ mod imp {
         pub about_page: RefCell<Option<AboutPage>>,
         pub unit_service: RefCell<Option<UnitService>>,
         pub selected_unit: RefCell<Option<UnitId>>,
+        pub dependency_graph: RefCell<Option<DependencyGraph>>,
         /// Unit kind shown on the shared units page.
         pub unit_kind: Cell<UnitKind>,
         /// Listing in flight; aborted when a newer one starts.
@@ -343,6 +344,14 @@ impl SystemdHubWindow {
         ));
         self.add_action(&service_action);
 
+        let show_dependencies = gio::SimpleAction::new("show-dependencies", None);
+        show_dependencies.connect_activate(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_, _| window.show_dependencies()
+        ));
+        self.add_action(&show_dependencies);
+
         if let Some(app) = self.application() {
             app.set_accels_for_action("win.refresh-services", &["<Control>r"]);
             app.set_accels_for_action("win.refresh-logs", &["<Control><Shift>r"]);
@@ -526,17 +535,21 @@ impl SystemdHubWindow {
     ///
     /// Units only ever activate units of their own manager, so the scope carries over.
     fn open_related_unit(&self, name: String) {
-        self.guard_unsaved(move |window| window.jump_to_unit(name));
+        let selected = self.imp().selected_unit.borrow().clone();
+        if let Some(UnitId { scope, .. }) = selected {
+            let id = UnitId { scope, name };
+            self.guard_unsaved(move |window| window.jump_to_unit(id));
+        }
     }
 
-    fn jump_to_unit(&self, name: String) {
+    /// Show a unit the user did not pick from the list, on the page of its kind.
+    fn jump_to_unit(&self, id: UnitId) {
         let imp = self.imp();
-        let Some(scope) = imp.selected_unit.borrow().as_ref().map(|id| id.scope) else {
+        let Some(kind) = UnitKind::from_name(&id.name) else {
             return;
         };
-        let Some(kind) = UnitKind::from_name(&name) else {
-            return;
-        };
+        // Selecting the page only reloads the list when the kind changes.
+        let same_kind = imp.unit_kind.get() == kind;
         if let Some(sidebar) = imp.sidebar.borrow().as_ref() {
             sidebar.select_page(SidebarPage::Units(kind));
         }
@@ -545,7 +558,67 @@ impl SystemdHubWindow {
             view.set_status(&format!("Loading {}…", kind.plural()));
         }
         imp.reveal_selected.set(true);
-        self.open_unit(UnitId { scope, name });
+        self.open_unit(id);
+        if same_kind {
+            self.refresh_units();
+        }
+    }
+
+    /// Open the dependency graph around the selected unit.
+    fn show_dependencies(&self) {
+        let imp = self.imp();
+        let Some(id) = imp.selected_unit.borrow().clone() else {
+            self.toast("No unit selected");
+            return;
+        };
+        let graph = imp
+            .dependency_graph
+            .borrow_mut()
+            .get_or_insert_with(|| self.build_dependency_graph())
+            .clone();
+        graph.present(id, self);
+    }
+
+    fn build_dependency_graph(&self) -> DependencyGraph {
+        let graph = DependencyGraph::new();
+        graph.connect_load(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |id| window.load_dependencies(id)
+        ));
+        graph.connect_open(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |id| window.guard_unsaved(move |window| window.jump_to_unit(id))
+        ));
+        graph
+    }
+
+    fn load_dependencies(&self, id: UnitId) {
+        let Some(service) = self.imp().unit_service.borrow().clone() else {
+            return;
+        };
+        glib::spawn_future_local(clone!(
+            #[weak(rename_to = window)]
+            self,
+            async move {
+                let id_for_task = id.clone();
+                let result = RUNTIME
+                    .spawn(async move { service.dependencies(&id_for_task).await })
+                    .await
+                    .unwrap_or_else(|e| Err(e.into()));
+                let Some(graph) = window.imp().dependency_graph.borrow().clone() else {
+                    return;
+                };
+                match result {
+                    Ok(map) => graph.set_map(map),
+                    Err(e) => {
+                        tracing::error!(error = %format!("{e:#}"), unit = %id, "failed to load dependencies");
+                        graph.set_error(&id, &format!("{e:#}"));
+                    }
+                }
+            }
+        ));
     }
 
     /// Explicit row activate (single-click / Enter): open inspector + load detail.

@@ -94,7 +94,7 @@ fn tone_css_class(tone: StateTone) -> Option<&'static str> {
     }
 }
 
-fn apply_tone(widget: &impl WidgetExt, tone: StateTone) {
+pub(super) fn apply_tone(widget: &impl WidgetExt, tone: StateTone) {
     for class in TONE_CLASSES {
         widget.remove_css_class(class);
     }
@@ -103,7 +103,7 @@ fn apply_tone(widget: &impl WidgetExt, tone: StateTone) {
     }
 }
 
-fn active_state_icon(active_state: &str) -> &'static str {
+pub(super) fn active_state_icon(active_state: &str) -> &'static str {
     match active_state {
         "active" => "emblem-ok-symbolic",
         "inactive" => "window-close-symbolic",
@@ -113,7 +113,7 @@ fn active_state_icon(active_state: &str) -> &'static str {
     }
 }
 
-fn active_state_tone(active_state: &str) -> StateTone {
+pub(super) fn active_state_tone(active_state: &str) -> StateTone {
     match active_state {
         "active" => StateTone::Success,
         "failed" => StateTone::Error,
@@ -320,6 +320,13 @@ impl ServiceDetailPage {
         let group = adw::PreferencesGroup::new();
         group.set_title("Details");
         group.set_description(Some("Runtime state and unit file information"));
+        let dependencies_btn = gtk::Button::builder()
+            .label("Dependencies")
+            .tooltip_text("Show what this unit needs and what needs it")
+            .valign(Align::Center)
+            .action_name("win.show-dependencies")
+            .build();
+        group.set_header_suffix(Some(&dependencies_btn));
 
         let scope = Self::value_label();
         let active_state = Self::value_label();

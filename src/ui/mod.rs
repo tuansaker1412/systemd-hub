@@ -2,6 +2,7 @@
 
 mod about;
 mod dashboard;
+mod dependency_graph;
 mod log_viewer;
 mod service_detail;
 mod service_list;
@@ -13,6 +14,7 @@ mod unit_object;
 
 pub use about::AboutPage;
 pub use dashboard::DashboardPage;
+pub use dependency_graph::DependencyGraph;
 pub use log_viewer::LogViewer;
 pub use service_detail::ServiceDetailPage;
 pub use service_list::ServiceListPage;
