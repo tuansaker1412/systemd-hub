@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **File** tab showing a unit's file and drop-ins, with an editor: units you wrote are edited in place, everything else through `override.conf`, so vendor files are never changed
 - Edits are checked with `systemd-analyze verify` before saving; system files are written through `pkexec`
 - **Remove Override** returns a unit to its original settings
+- **Dependencies** graph for each unit: what needs it, what it needs, and how strongly, with click-through and Back
+- Stopping or restarting a unit first lists the running units that go down with it
 - Confirmation before stopping, restarting, or disabling units the session or network depends on
 - Warning before unsaved edits are lost
 
@@ -31,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Service list no longer jumps back to the open service while scrolling
 - Refreshing the service list keeps the current scroll position
 - Clicking a column header now sorts the list
+- Jumping to a unit of the kind already shown reloads the list and scrolls to it
 - **Reload** is only enabled for units that support it
 
 ## [0.1.3] - 2026-07-17

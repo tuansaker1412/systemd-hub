@@ -111,7 +111,8 @@ Các model nên giữ logic domain nhỏ, ví dụ `status_label()` hoặc `is_r
 - Danh sách `.service` unit.
 - Phân loại service (filter chips): Applications (mặc định), System, Custom, User, Generated, All.
 - Tab File: xem và sửa unit file (`src/services/unit_files.rs`). File tự viết sửa trực tiếp, còn lại dùng drop-in `override.conf`; không bao giờ sửa file của package.
-- Hỏi trước khi Stop/Restart/Disable unit quan trọng (`src/utils/critical.rs`).
+- Hỏi trước khi Stop/Restart/Disable unit quan trọng, và trước khi Stop/Restart kéo theo unit khác đang chạy (`src/utils/critical.rs`).
+- Đồ thị phụ thuộc quanh một unit: quan hệ trong `src/models/dependency.rs`, bố cục trong `src/utils/graph_layout.rs`, hộp thoại trong `src/ui/dependency_graph.rs`. `After`/`Before` chỉ là thứ tự nên không tính là phụ thuộc.
 - Trang Timers, Sockets, Paths dùng chung danh sách và panel chi tiết với Services, chỉ đổi `UnitKind` và cột.
 - Chi tiết unit; mở được unit do timer/socket/path kích hoạt.
 - Start, Stop, Restart, Reload, Enable, Disable qua D-Bus.

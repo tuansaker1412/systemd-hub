@@ -61,7 +61,7 @@ The app talks to systemd over D-Bus (`org.freedesktop.systemd1`) instead of spaw
 | Unit file editor (drop-ins, syntax check, undo) | ✅ |
 | Confirmation before interrupting critical units | ✅ |
 | Timers / sockets / paths views | ✅ |
-| Dependency graph | 🔜 |
+| Dependency graph and stop impact | ✅ |
 
 ---
 
