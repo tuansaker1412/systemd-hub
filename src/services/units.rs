@@ -5,13 +5,13 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::dbus::SystemdClient;
-use crate::models::{ServiceAction, UnitDetail, UnitId, UnitScope, UnitSummary};
+use crate::models::{ServiceAction, UnitDetail, UnitId, UnitKind, UnitScope, UnitSummary};
 
 type ClientSlot = Arc<Mutex<Option<SystemdClient>>>;
 
-/// Services from every reachable manager.
+/// Units of one kind from every reachable manager.
 #[derive(Debug)]
-pub struct ServiceListing {
+pub struct UnitListing {
     pub units: Vec<UnitSummary>,
     /// Set when one manager could not be listed; `units` then holds the other's.
     pub warning: Option<String>,
@@ -48,15 +48,15 @@ impl UnitService {
         Ok(client)
     }
 
-    async fn list_scope(&self, scope: UnitScope) -> Result<Vec<UnitSummary>> {
-        self.client(scope).await?.list_services().await
+    async fn list_scope(&self, scope: UnitScope, kind: UnitKind) -> Result<Vec<UnitSummary>> {
+        self.client(scope).await?.list_units(kind).await
     }
 
-    /// List system and user services. Fails only when both managers fail.
-    pub async fn list_services(&self) -> Result<ServiceListing> {
+    /// List system and user units of `kind`. Fails only when both managers fail.
+    pub async fn list_units(&self, kind: UnitKind) -> Result<UnitListing> {
         let (system, user) = tokio::join!(
-            self.list_scope(UnitScope::System),
-            self.list_scope(UnitScope::User)
+            self.list_scope(UnitScope::System, kind),
+            self.list_scope(UnitScope::User, kind)
         );
         combine_listings(system, user)
     }
@@ -75,18 +75,18 @@ impl UnitService {
 fn combine_listings(
     system: Result<Vec<UnitSummary>>,
     user: Result<Vec<UnitSummary>>,
-) -> Result<ServiceListing> {
+) -> Result<UnitListing> {
     let (mut units, warning) = match (system, user) {
         (Ok(mut system), Ok(user)) => {
             system.extend(user);
             (system, None)
         }
-        (Ok(system), Err(e)) => (system, Some(format!("User services unavailable: {e:#}"))),
-        (Err(e), Ok(user)) => (user, Some(format!("System services unavailable: {e:#}"))),
+        (Ok(system), Err(e)) => (system, Some(format!("User units unavailable: {e:#}"))),
+        (Err(e), Ok(user)) => (user, Some(format!("System units unavailable: {e:#}"))),
         (Err(system), Err(user)) => bail!("system: {system:#}; user: {user:#}"),
     };
     units.sort_by_cached_key(|u| (u.name.to_lowercase(), u.scope));
-    Ok(ServiceListing { units, warning })
+    Ok(UnitListing { units, warning })
 }
 
 #[cfg(test)]
@@ -107,6 +107,8 @@ mod tests {
             enabled_state: "enabled".into(),
             unit_file_path: String::new(),
             category: UnitCategory::System,
+            triggers: Vec::new(),
+            props: None,
         }
     }
 

@@ -1,4 +1,4 @@
-//! Service list with search, category chips, sort, and ColumnView.
+//! Unit list (services, timers, sockets, paths) with search, category chips, sort, and ColumnView.
 
 use gtk4::prelude::*;
 use gtk4::{
@@ -9,16 +9,77 @@ use gtk4::{
 };
 use libadwaita as adw;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::models::{StateTone, UnitCategory, UnitId, UnitSummary};
+use crate::models::{StateTone, UnitCategory, UnitId, UnitKind, UnitProps, UnitSummary};
 use crate::ui::UnitObject;
+use crate::utils::format_timestamp;
 
 /// Active category chip: one category or All.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CategoryFilter {
     All,
     Only(UnitCategory),
+}
+
+impl CategoryFilter {
+    /// Services default to Applications, what users care about most. Other kinds
+    /// are few and mostly System, so they start unfiltered.
+    fn default_for(kind: UnitKind) -> Self {
+        match kind {
+            UnitKind::Service => Self::Only(UnitCategory::Application),
+            _ => Self::All,
+        }
+    }
+}
+
+const ORIGIN_CSS: &str = ".origin-badge { \
+    padding: 1px 8px; \
+    border-radius: 99px; \
+    background: alpha(currentColor, 0.1); \
+}";
+
+/// Kinds that activate other units.
+const ACTIVATORS: &[UnitKind] = &[UnitKind::Timer, UnitKind::Socket, UnitKind::Path];
+
+fn next_run(unit: &UnitSummary) -> Option<u64> {
+    match unit.props {
+        Some(UnitProps::Timer { next, .. }) => next,
+        _ => None,
+    }
+}
+
+fn last_run(unit: &UnitSummary) -> Option<u64> {
+    match unit.props {
+        Some(UnitProps::Timer { last, .. }) => last,
+        _ => None,
+    }
+}
+
+/// Listen addresses or watched paths.
+fn activation_source(unit: &UnitSummary) -> String {
+    match &unit.props {
+        Some(UnitProps::Socket { listen: items, .. } | UnitProps::Path { watches: items })
+            if !items.is_empty() =>
+        {
+            items.join(", ")
+        }
+        _ => "—".into(),
+    }
+}
+
+fn activates(unit: &UnitSummary) -> String {
+    if unit.triggers.is_empty() {
+        "—".into()
+    } else {
+        unit.triggers.join(", ")
+    }
+}
+
+/// Earliest first, with missing times last.
+fn compare_times(a: Option<u64>, b: Option<u64>) -> std::cmp::Ordering {
+    a.unwrap_or(u64::MAX).cmp(&b.unwrap_or(u64::MAX))
 }
 
 /// Adwaita semantic CSS classes used for state labels/icons.
@@ -73,6 +134,15 @@ pub struct ServiceListPage {
     status_label: Label,
     total_count: Rc<Cell<u32>>,
     category_filter: Rc<Cell<CategoryFilter>>,
+    kind: Rc<Cell<UnitKind>>,
+    /// Last chip used for each kind, restored when switching back.
+    category_by_kind: RefCell<HashMap<UnitKind, CategoryFilter>>,
+    chips: Vec<(CategoryFilter, ToggleButton)>,
+    /// Columns that only apply to some kinds.
+    kind_columns: Vec<(ColumnViewColumn, &'static [UnitKind])>,
+    title: Label,
+    search_entry: SearchEntry,
+    search_text: Rc<RefCell<String>>,
     /// When true, selection signals are ignored (list rebuild / programmatic select).
     suppress_selection: Rc<Cell<bool>>,
 }
@@ -83,8 +153,8 @@ impl ServiceListPage {
 
         let search_text = Rc::new(RefCell::new(String::new()));
         let search_text_filter = search_text.clone();
-        // Default: Applications — what users care about most.
-        let category_filter = Rc::new(Cell::new(CategoryFilter::Only(UnitCategory::Application)));
+        let kind = Rc::new(Cell::new(UnitKind::Service));
+        let category_filter = Rc::new(Cell::new(CategoryFilter::default_for(kind.get())));
         let category_filter_for_match = category_filter.clone();
 
         let filter = CustomFilter::new(move |obj| {
@@ -110,6 +180,12 @@ impl ServiceListPage {
                 || unit.sub_state().to_lowercase().contains(&q)
                 || unit.enabled_state().to_lowercase().contains(&q)
                 || unit.category().label().to_lowercase().contains(&q)
+                || unit
+                    .summary()
+                    .triggers
+                    .join(" ")
+                    .to_lowercase()
+                    .contains(&q)
         });
 
         let filter_model = FilterListModel::new(Some(store.clone()), Some(filter.clone()));
@@ -127,9 +203,7 @@ impl ServiceListPage {
         });
 
         let multi = MultiSorter::new();
-        multi.append(name_sorter);
-
-        let sort_model = SortListModel::new(Some(filter_model), Some(multi));
+        let sort_model = SortListModel::new(Some(filter_model), Some(multi.clone()));
         let selection = SingleSelection::new(Some(sort_model));
         selection.set_autoselect(false);
         selection.set_can_unselect(true);
@@ -147,8 +221,14 @@ impl ServiceListPage {
             .vexpand(true)
             .build();
 
+        // Clicked column header first, then name.
+        if let Some(sorter) = column_view.sorter() {
+            multi.append(sorter);
+        }
+        multi.append(name_sorter);
+
         column_view.append_column(&Self::text_column(
-            "Service",
+            "Name",
             220,
             true,
             |u| u.name(),
@@ -168,6 +248,82 @@ impl ServiceListPage {
                     .into()
             },
         ));
+        column_view.append_column(&Self::origin_column());
+
+        let kind_columns: Vec<(ColumnViewColumn, &'static [UnitKind])> = vec![
+            (
+                Self::text_column(
+                    "Next",
+                    160,
+                    false,
+                    |u| format_timestamp(next_run(&u.summary())),
+                    |_| StateTone::Normal,
+                    |a, b| compare_times(next_run(&a.summary()), next_run(&b.summary())).into(),
+                ),
+                &[UnitKind::Timer],
+            ),
+            (
+                Self::text_column(
+                    "Last",
+                    160,
+                    false,
+                    |u| format_timestamp(last_run(&u.summary())),
+                    |_| StateTone::Normal,
+                    |a, b| compare_times(last_run(&a.summary()), last_run(&b.summary())).into(),
+                ),
+                &[UnitKind::Timer],
+            ),
+            (
+                Self::text_column(
+                    "Listen",
+                    240,
+                    true,
+                    |u| activation_source(&u.summary()),
+                    |_| StateTone::Normal,
+                    |a, b| {
+                        activation_source(&a.summary())
+                            .cmp(&activation_source(&b.summary()))
+                            .into()
+                    },
+                ),
+                &[UnitKind::Socket],
+            ),
+            (
+                Self::text_column(
+                    "Watches",
+                    240,
+                    true,
+                    |u| activation_source(&u.summary()),
+                    |_| StateTone::Normal,
+                    |a, b| {
+                        activation_source(&a.summary())
+                            .cmp(&activation_source(&b.summary()))
+                            .into()
+                    },
+                ),
+                &[UnitKind::Path],
+            ),
+            (
+                Self::text_column(
+                    "Activates",
+                    200,
+                    true,
+                    |u| activates(&u.summary()),
+                    |_| StateTone::Normal,
+                    |a, b| activates(&a.summary()).cmp(&activates(&b.summary())).into(),
+                ),
+                ACTIVATORS,
+            ),
+            (Self::running_checkbox_column(), &[UnitKind::Service]),
+        ];
+        let (running_column, _) = kind_columns.last().expect("running column");
+        for (column, kinds) in &kind_columns {
+            column.set_visible(kinds.contains(&kind.get()));
+            if column != running_column {
+                column_view.append_column(column);
+            }
+        }
+
         column_view.append_column(&Self::active_icon_column());
         column_view.append_column(&Self::text_column(
             "Status",
@@ -185,7 +341,7 @@ impl ServiceListPage {
             |u| u.summary().enabled_state_tone(),
             |a, b| a.enabled_state().cmp(&b.enabled_state()).into(),
         ));
-        column_view.append_column(&Self::running_checkbox_column());
+        column_view.append_column(running_column);
 
         let scrolled = ScrolledWindow::builder()
             .child(&column_view)
@@ -194,7 +350,7 @@ impl ServiceListPage {
             .build();
 
         let search_entry = SearchEntry::builder()
-            .placeholder_text("Search services…")
+            .placeholder_text(format!("Search {}…", kind.get().plural()))
             .hexpand(true)
             .build();
 
@@ -203,7 +359,7 @@ impl ServiceListPage {
         refresh_btn.set_action_name(Some("win.refresh-services"));
 
         let status_label = Label::builder()
-            .label("No services loaded")
+            .label("Not loaded yet")
             .css_classes(["dimmed"])
             .xalign(0.0)
             .hexpand(true)
@@ -235,7 +391,7 @@ impl ServiceListPage {
             (
                 CategoryFilter::Only(UnitCategory::System),
                 "System",
-                "Core OS and infrastructure services",
+                "Core OS and infrastructure units",
             ),
             (
                 CategoryFilter::Only(UnitCategory::Custom),
@@ -245,26 +401,22 @@ impl ServiceListPage {
             (
                 CategoryFilter::Only(UnitCategory::User),
                 "User",
-                "User-session services (systemctl --user)",
+                "User-session units (systemctl --user)",
             ),
             (
                 CategoryFilter::Only(UnitCategory::Generated),
                 "Generated",
                 "Generator and transient units",
             ),
-            (CategoryFilter::All, "All", "All services"),
+            (CategoryFilter::All, "All", "Everything"),
         ];
 
-        let mut group_anchor: Option<ToggleButton> = None;
+        let mut chip_buttons: Vec<(CategoryFilter, ToggleButton)> = Vec::new();
         for (value, label, tooltip) in chips {
             let btn = ToggleButton::with_label(label);
             btn.set_tooltip_text(Some(tooltip));
-            if let Some(anchor) = &group_anchor {
-                btn.set_group(Some(anchor));
-            } else {
-                group_anchor = Some(btn.clone());
-            }
-            if *value == CategoryFilter::Only(UnitCategory::Application) {
+            btn.set_group(chip_buttons.first().map(|(_, anchor)| anchor));
+            if *value == category_filter.get() {
                 btn.set_active(true);
             }
 
@@ -273,6 +425,7 @@ impl ServiceListPage {
             let status = status_label.clone();
             let selection_for_status = selection.clone();
             let total_for_status = total_count.clone();
+            let kind_for_chip = kind.clone();
             let chip_value = *value;
             btn.connect_toggled(move |btn| {
                 if !btn.is_active() {
@@ -285,9 +438,11 @@ impl ServiceListPage {
                     selection_for_status.n_items(),
                     total_for_status.get(),
                     chip_value,
+                    kind_for_chip.get(),
                 );
             });
             chip_box.append(&btn);
+            chip_buttons.push((*value, btn));
         }
 
         let chips_scroll = ScrolledWindow::builder()
@@ -299,12 +454,11 @@ impl ServiceListPage {
         chips_scroll.set_propagate_natural_height(true);
 
         let header = adw::HeaderBar::new();
-        header.set_title_widget(Some(
-            &Label::builder()
-                .label("Services")
-                .css_classes(["title"])
-                .build(),
-        ));
+        let title = Label::builder()
+            .label(kind.get().title())
+            .css_classes(["title"])
+            .build();
+        header.set_title_widget(Some(&title));
 
         let bottom = gtk::Box::new(Orientation::Horizontal, 8);
         bottom.set_margin_start(12);
@@ -326,20 +480,22 @@ impl ServiceListPage {
         let selection_for_search = selection.clone();
         let total_for_search = total_count.clone();
         let cat_for_search = category_filter.clone();
+        let kind_for_search = kind.clone();
         search_entry.connect_search_changed(move |entry| {
-            *search_text_for_entry.borrow_mut() = entry.text().to_string();
+            let text = entry.text().to_string();
+            if *search_text_for_entry.borrow() == text {
+                return;
+            }
+            *search_text_for_entry.borrow_mut() = text;
             filter_for_search.changed(FilterChange::Different);
             Self::write_status_label(
                 &status_for_search,
                 selection_for_search.n_items(),
                 total_for_search.get(),
                 cat_for_search.get(),
+                kind_for_search.get(),
             );
         });
-
-        // Keep search widgets alive via the widget tree; only retain what methods need.
-        let _ = search_entry;
-        let _ = search_text;
 
         Self {
             widget: toolbar,
@@ -350,21 +506,34 @@ impl ServiceListPage {
             status_label,
             total_count,
             category_filter,
+            kind,
+            category_by_kind: RefCell::new(HashMap::new()),
+            chips: chip_buttons,
+            kind_columns,
+            title,
+            search_entry,
+            search_text,
             suppress_selection: Rc::new(Cell::new(false)),
         }
     }
 
-    fn write_status_label(label: &Label, visible: u32, total: u32, category: CategoryFilter) {
+    fn write_status_label(
+        label: &Label,
+        visible: u32,
+        total: u32,
+        category: CategoryFilter,
+        kind: UnitKind,
+    ) {
         if total == 0 {
-            label.set_label("No services loaded");
+            label.set_label(&format!("No {} found", kind.plural()));
             return;
         }
         let noun = match category {
             CategoryFilter::All => {
                 if visible == 1 {
-                    "service"
+                    kind.suffix()
                 } else {
-                    "services"
+                    kind.plural()
                 }
             }
             CategoryFilter::Only(c) => {
@@ -395,7 +564,51 @@ impl ServiceListPage {
             self.selection.n_items(),
             self.total_count.get(),
             self.category_filter.get(),
+            self.kind.get(),
         );
+    }
+
+    /// Switch to another unit kind: clears the rows and search, and swaps the
+    /// title, columns and category chip. The caller loads the new rows.
+    pub fn set_kind(&self, kind: UnitKind) {
+        let previous = self.kind.replace(kind);
+        self.category_by_kind
+            .borrow_mut()
+            .insert(previous, self.category_filter.get());
+
+        self.suppress_selection.set(true);
+        self.store.remove_all();
+        self.suppress_selection.set(false);
+        self.total_count.set(0);
+
+        self.title.set_label(kind.title());
+        self.search_text.borrow_mut().clear();
+        self.search_entry.set_text("");
+        self.search_entry
+            .set_placeholder_text(Some(&format!("Search {}…", kind.plural())));
+        for (column, kinds) in &self.kind_columns {
+            column.set_visible(kinds.contains(&kind));
+        }
+
+        let category = self
+            .category_by_kind
+            .borrow()
+            .get(&kind)
+            .copied()
+            .unwrap_or(CategoryFilter::default_for(kind));
+        self.activate_chip(category);
+        self.filter.changed(FilterChange::Different);
+    }
+
+    /// Select the All chip, so that any unit of the current kind is visible.
+    pub fn show_all_categories(&self) {
+        self.activate_chip(CategoryFilter::All);
+    }
+
+    fn activate_chip(&self, category: CategoryFilter) {
+        if let Some((_, chip)) = self.chips.iter().find(|(value, _)| *value == category) {
+            chip.set_active(true);
+        }
     }
 
     fn text_column(
@@ -450,6 +663,55 @@ impl ServiceListPage {
             .factory(&factory)
             .expand(expand)
             .fixed_width(width)
+            .sorter(&sorter)
+            .resizable(true)
+            .build()
+    }
+
+    /// Where a unit comes from, as a badge. Tells same-named units apart.
+    fn origin_column() -> ColumnViewColumn {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(ORIGIN_CSS);
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+
+        let factory = SignalListItemFactory::new();
+        factory.connect_setup(move |_, item| {
+            let badge = Label::builder()
+                .halign(Align::Start)
+                .valign(Align::Center)
+                .css_classes(["origin-badge", "caption"])
+                .build();
+            item.downcast_ref::<gtk::ListItem>()
+                .expect("ListItem")
+                .set_child(Some(&badge));
+        });
+        factory.connect_bind(move |_, item| {
+            let list_item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
+            let unit = list_item.item().and_downcast::<UnitObject>();
+            let badge = list_item.child().and_downcast::<Label>();
+            if let (Some(unit), Some(badge)) = (unit, badge) {
+                badge.set_label(unit.category().origin());
+            }
+        });
+
+        let sorter = CustomSorter::new(|a, b| {
+            let origin = |o: &gtk::glib::Object| {
+                o.downcast_ref::<UnitObject>()
+                    .map(|u| u.category().origin())
+            };
+            origin(a).cmp(&origin(b)).into()
+        });
+
+        ColumnViewColumn::builder()
+            .title("Origin")
+            .factory(&factory)
+            .fixed_width(110)
             .sorter(&sorter)
             .resizable(true)
             .build()
@@ -618,6 +880,20 @@ impl ServiceListPage {
             }
         }
         false
+    }
+
+    /// Scroll to a unit the user did not click, e.g. after jumping from a timer.
+    pub fn scroll_to_unit(&self, id: &UnitId) {
+        let position = (0..self.selection.n_items()).find(|i| {
+            self.selection
+                .item(*i)
+                .and_downcast::<UnitObject>()
+                .is_some_and(|u| u.id() == *id)
+        });
+        if let Some(position) = position {
+            self.column_view
+                .scroll_to(position, None, gtk::ListScrollFlags::NONE, None);
+        }
     }
 
     /// Clear the list highlight without treating it as a user unselect when suppressed.

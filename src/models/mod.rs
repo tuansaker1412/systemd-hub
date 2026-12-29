@@ -7,5 +7,6 @@ mod unit;
 pub use settings::AppTheme;
 pub use system_info::SystemInfo;
 pub use unit::{
-    ServiceAction, StateTone, UnitCategory, UnitDetail, UnitId, UnitScope, UnitSummary,
+    ServiceAction, StateTone, UnitCategory, UnitDetail, UnitId, UnitKind, UnitProps, UnitScope,
+    UnitSummary,
 };

@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **User services** (`systemctl --user`): the **User** chip now lists units from the user manager, with details, lifecycle actions, enable/disable, and logs
 - **Scope** row (System / User) in the service detail panel
+- **Timers**, **Sockets**, and **Paths** pages for system and user units, with next/last run, listen addresses, watched paths, and the unit each one activates
+- Button in the detail panel to jump from a timer, socket, or path to the unit it activates
+- **Origin** badge column in the unit list
 
 ### Changed
 
@@ -22,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Service list no longer jumps back to the open service while scrolling
 - Refreshing the service list keeps the current scroll position
+- Clicking a column header now sorts the list
+- **Reload** is only enabled for units that support it
 
 ## [0.1.3] - 2026-07-17
 

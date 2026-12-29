@@ -97,6 +97,8 @@ Enable/Disable gọi `EnableUnitFiles` hoặc `DisableUnitFiles`, sau đó reloa
 `src/models/unit.rs` chứa:
 
 - `UnitScope` / `UnitId`: scope (System/User) và định danh unit gồm scope + tên. Không so sánh unit chỉ bằng tên vì hai scope có thể trùng tên.
+- `UnitKind`: Service, Timer, Socket, Path; suy ra từ đuôi tên unit.
+- `UnitProps`: thuộc tính riêng của từng loại (PID, lịch chạy, địa chỉ lắng nghe, đường dẫn theo dõi).
 - `UnitSummary`: dữ liệu cho từng dòng trong service list.
 - `UnitDetail`: dữ liệu đầy đủ cho service đang chọn.
 - `ServiceAction`: enum cho Start, Stop, Restart, Reload, Enable, Disable.
@@ -108,7 +110,8 @@ Các model nên giữ logic domain nhỏ, ví dụ `status_label()` hoặc `is_r
 - Dashboard hệ thống.
 - Danh sách `.service` unit.
 - Phân loại service (filter chips): Applications (mặc định), System, Custom, User, Generated, All.
-- Chi tiết service.
+- Trang Timers, Sockets, Paths dùng chung danh sách và panel chi tiết với Services, chỉ đổi `UnitKind` và cột.
+- Chi tiết unit; mở được unit do timer/socket/path kích hoạt.
 - Start, Stop, Restart, Reload, Enable, Disable qua D-Bus.
 - Log viewer qua `journalctl`.
 - Search, refresh, follow logs.

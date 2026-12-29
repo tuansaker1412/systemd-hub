@@ -1,7 +1,9 @@
 //! Shared helpers.
 
+mod timers;
 mod unit_category;
 
+pub use timers::{format_timestamp, next_elapse, relative_time, timestamp};
 pub use unit_category::classify_unit;
 
 /// Format a byte count into a human-readable string.

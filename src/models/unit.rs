@@ -21,6 +21,81 @@ impl UnitScope {
     }
 }
 
+/// Unit types the app can list and manage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum UnitKind {
+    #[default]
+    Service,
+    Timer,
+    Socket,
+    Path,
+}
+
+impl UnitKind {
+    pub const ALL: [Self; 4] = [Self::Service, Self::Timer, Self::Socket, Self::Path];
+
+    /// Unit type from the name's suffix; `None` for types the app does not manage.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let (_, suffix) = name.rsplit_once('.')?;
+        Self::ALL.into_iter().find(|kind| kind.suffix() == suffix)
+    }
+
+    /// Name suffix without the dot.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Service => "service",
+            Self::Timer => "timer",
+            Self::Socket => "socket",
+            Self::Path => "path",
+        }
+    }
+
+    /// Page title.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Service => "Services",
+            Self::Timer => "Timers",
+            Self::Socket => "Sockets",
+            Self::Path => "Paths",
+        }
+    }
+
+    /// Lower-case plural for running text.
+    pub fn plural(self) -> &'static str {
+        match self {
+            Self::Service => "services",
+            Self::Timer => "timers",
+            Self::Socket => "sockets",
+            Self::Path => "paths",
+        }
+    }
+}
+
+/// Properties specific to one unit type. Times are µs since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitProps {
+    Service {
+        main_pid: u32,
+        memory_bytes: Option<u64>,
+        exec_start: String,
+    },
+    Timer {
+        next: Option<u64>,
+        last: Option<u64>,
+        schedule: Vec<String>,
+        persistent: bool,
+    },
+    Socket {
+        listen: Vec<String>,
+        connections: u32,
+        accepted: u32,
+        accept: bool,
+    },
+    Path {
+        watches: Vec<String>,
+    },
+}
+
 /// Identity of a unit. Names alone are ambiguous: `dbus.service`, for example,
 /// commonly exists on both the system and the user manager.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -75,6 +150,14 @@ impl UnitCategory {
         }
     }
 
+    /// Badge text in the Origin column.
+    pub fn origin(self) -> &'static str {
+        match self {
+            Self::Application => "Application",
+            other => other.label(),
+        }
+    }
+
     /// Singular noun for status bar (“1 system service”).
     pub fn singular(self) -> &'static str {
         match self {
@@ -87,7 +170,7 @@ impl UnitCategory {
     }
 }
 
-/// Summary row for the service list.
+/// Summary row for the unit list.
 #[derive(Debug, Clone)]
 pub struct UnitSummary {
     pub scope: UnitScope,
@@ -101,6 +184,10 @@ pub struct UnitSummary {
     /// Absolute path of the unit file from ListUnitFiles / FragmentPath.
     pub unit_file_path: String,
     pub category: UnitCategory,
+    /// Units this one activates (timers, sockets and paths).
+    pub triggers: Vec<String>,
+    /// Type-specific columns; `None` for services and units that are not loaded.
+    pub props: Option<UnitProps>,
 }
 
 /// Visual tone for unit state labels in the UI.
@@ -180,8 +267,8 @@ impl UnitSummary {
     }
 }
 
-/// Full detail for the selected service.
-#[derive(Debug, Clone, Default)]
+/// Full detail for the selected unit.
+#[derive(Debug, Clone)]
 pub struct UnitDetail {
     pub scope: UnitScope,
     pub name: String,
@@ -189,9 +276,10 @@ pub struct UnitDetail {
     pub active_state: String,
     pub sub_state: String,
     pub load_state: String,
-    pub main_pid: u32,
-    pub memory_bytes: Option<u64>,
-    pub exec_start: String,
+    pub can_reload: bool,
+    /// Units this one activates (timers, sockets and paths).
+    pub triggers: Vec<String>,
+    pub props: UnitProps,
     pub fragment_path: String,
     pub enabled_state: String,
     pub unit_path: String,
@@ -255,12 +343,12 @@ impl ServiceAction {
     /// Short user-facing description for tooltips.
     pub fn tooltip(self) -> &'static str {
         match self {
-            Self::Start => "Start this service",
-            Self::Stop => "Stop this service",
-            Self::Restart => "Restart this service (stop, then start)",
+            Self::Start => "Start this unit",
+            Self::Stop => "Stop this unit",
+            Self::Restart => "Restart this unit (stop, then start)",
             Self::Reload => "Reload unit configuration without a full restart",
-            Self::Enable => "Enable this service to start at boot",
-            Self::Disable => "Disable this service from starting at boot",
+            Self::Enable => "Enable this unit to start automatically",
+            Self::Disable => "Stop this unit from starting automatically",
         }
     }
 }
@@ -281,6 +369,8 @@ mod tests {
             enabled_state: enabled.into(),
             unit_file_path: String::new(),
             category: UnitCategory::Application,
+            triggers: Vec::new(),
+            props: None,
         }
     }
 
@@ -330,6 +420,16 @@ mod tests {
             summary("inactive", "dead", "masked").enabled_state_tone(),
             StateTone::Error
         );
+    }
+
+    #[test]
+    fn kind_comes_from_the_name_suffix() {
+        assert_eq!(UnitKind::from_name("a.b.timer"), Some(UnitKind::Timer));
+        assert_eq!(UnitKind::from_name("x@1.service"), Some(UnitKind::Service));
+        assert_eq!(UnitKind::from_name("dbus.socket"), Some(UnitKind::Socket));
+        assert_eq!(UnitKind::from_name("cups.path"), Some(UnitKind::Path));
+        assert_eq!(UnitKind::from_name("home.mount"), None);
+        assert_eq!(UnitKind::from_name("service"), None);
     }
 
     #[test]

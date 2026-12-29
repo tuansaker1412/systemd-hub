@@ -1,6 +1,6 @@
 //! Classify systemd units into UX categories for list filtering.
 
-use crate::models::{UnitCategory, UnitScope};
+use crate::models::{UnitCategory, UnitKind, UnitScope};
 
 /// Classify a unit from file path, name, scope, and unit-file enable state.
 ///
@@ -84,7 +84,10 @@ fn is_vendor_path(path: &str) -> bool {
 
 /// Core OS / infrastructure unit names that should appear under System.
 pub fn is_core_unit_name(name: &str) -> bool {
-    let base = name.strip_suffix(".service").unwrap_or(name);
+    let base = match UnitKind::from_name(name) {
+        Some(kind) => &name[..name.len() - kind.suffix().len() - 1],
+        None => name,
+    };
     let base_lower = base.to_ascii_lowercase();
 
     // Instantiated templates: match on the template stem (before '@').
@@ -325,6 +328,14 @@ mod tests {
             ),
             UnitCategory::Generated
         );
+    }
+
+    #[test]
+    fn core_names_match_for_every_unit_kind() {
+        for name in ["apt-daily.service", "apt-daily.timer", "apport.path"] {
+            assert!(is_core_unit_name(name), "{name}");
+        }
+        assert!(!is_core_unit_name("docker.socket"));
     }
 
     #[test]

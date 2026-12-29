@@ -54,12 +54,12 @@ The app talks to systemd over D-Bus (`org.freedesktop.systemd1`) instead of spaw
 |---------|--------|
 | Native GTK 4 + libadwaita UI | ✅ |
 | Theme: System / Light / Dark (Settings) | ✅ |
-| Sidebar navigation (Dashboard / Services / Settings / About) | ✅ |
+| Sidebar navigation (Dashboard / Services / Timers / Sockets / Paths / Settings / About) | ✅ |
 | About page (logo, version, developer, repo & issues) | ✅ |
 | Toast feedback for actions and errors | ✅ |
 | Keyboard shortcuts | ✅ |
 | Unit file editor | 🔜 |
-| Timers / sockets / paths views | 🔜 |
+| Timers / sockets / paths views | ✅ |
 | Dependency graph | 🔜 |
 
 ---

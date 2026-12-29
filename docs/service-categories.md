@@ -76,6 +76,10 @@ Map path → package qua dpkg/rpm; gói core (`systemd`, `dbus`, `network-manage
 
 Single-select chips: `Applications | System | Custom | User | Generated | All`, default **Applications**.
 
+Cột **Origin** hiện nhóm của từng unit dạng badge, nên unit trùng tên ở hai scope vẫn phân biệt được.
+
+Trang Timers, Sockets và Paths dùng cùng bộ chip, mặc định **All** vì đa số thuộc nhóm System.
+
 Status bar: filtered count with category label.
 
 ---
@@ -83,4 +87,3 @@ Status bar: filtered count with category label.
 ## Follow-ups
 
 1. Package index (dpkg/rpm) cho System vs App chính xác hơn.
-2. Cột/badge Origin (tuỳ chọn).

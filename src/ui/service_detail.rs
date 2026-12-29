@@ -1,4 +1,4 @@
-//! Service detail panel with action buttons.
+//! Unit detail panel with action buttons.
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk, Align, Image, Label, Orientation};
@@ -7,10 +7,70 @@ use libadwaita::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::models::{ServiceAction, StateTone, UnitDetail, UnitId, UnitScope};
-use crate::utils::format_bytes;
+use crate::models::{ServiceAction, StateTone, UnitDetail, UnitId, UnitKind, UnitProps, UnitScope};
+use crate::utils::{format_bytes, format_timestamp, relative_time};
 
 type EnableHandlers = Rc<RefCell<Vec<Box<dyn Fn(bool)>>>>;
+type OpenUnitHandlers = Rc<RefCell<Vec<Box<dyn Fn(String)>>>>;
+
+/// Most type-specific rows any unit kind needs.
+const MAX_PROPS_ROWS: usize = 4;
+
+/// Title and value of each type-specific row. `now` is µs since the epoch.
+fn props_rows(props: &UnitProps, now: u64) -> Vec<(&'static str, String)> {
+    let or_dash = |text: String| if text.is_empty() { "—".into() } else { text };
+    let yes_no = |value: bool| String::from(if value { "Yes" } else { "No" });
+    let time = |value: Option<u64>| match value {
+        Some(t) => format!("{} ({})", format_timestamp(value), relative_time(t, now)),
+        None => "—".into(),
+    };
+    match props {
+        UnitProps::Service {
+            main_pid,
+            memory_bytes,
+            exec_start,
+        } => vec![
+            (
+                "Main PID",
+                or_dash(if *main_pid == 0 {
+                    String::new()
+                } else {
+                    main_pid.to_string()
+                }),
+            ),
+            (
+                "Memory",
+                or_dash(memory_bytes.map(format_bytes).unwrap_or_default()),
+            ),
+            ("ExecStart", or_dash(exec_start.clone())),
+        ],
+        UnitProps::Timer {
+            next,
+            last,
+            schedule,
+            persistent,
+        } => vec![
+            ("Next", time(*next)),
+            ("Last", time(*last)),
+            ("Schedule", or_dash(schedule.join("\n"))),
+            ("Persistent", yes_no(*persistent)),
+        ],
+        UnitProps::Socket {
+            listen,
+            connections,
+            accepted,
+            accept,
+        } => vec![
+            ("Listen", or_dash(listen.join("\n"))),
+            (
+                "Connections",
+                format!("{connections} open, {accepted} accepted"),
+            ),
+            ("Accept", yes_no(*accept)),
+        ],
+        UnitProps::Path { watches } => vec![("Watches", or_dash(watches.join("\n")))],
+    }
+}
 
 const TONE_CLASSES: &[&str] = &["success", "warning", "error", "dimmed"];
 
@@ -85,8 +145,8 @@ fn enabled_subtitle(state: &str, scope: UnitScope) -> String {
 
 fn enabled_tooltip(scope: UnitScope) -> &'static str {
     match scope {
-        UnitScope::System => "When on, the service is enabled to start automatically at boot",
-        UnitScope::User => "When on, the service is enabled to start automatically at login",
+        UnitScope::System => "When on, the unit is enabled to start automatically at boot",
+        UnitScope::User => "When on, the unit is enabled to start automatically at login",
     }
 }
 
@@ -95,10 +155,11 @@ fn action_tooltip(action: ServiceAction, running: bool, sensitive: bool) -> Stri
         return action.tooltip().into();
     }
     match action {
-        ServiceAction::Start if running => "Service is already running".into(),
+        ServiceAction::Start if running => "Already running".into(),
         ServiceAction::Stop | ServiceAction::Restart | ServiceAction::Reload if !running => {
-            "Service is not running".into()
+            "Not running".into()
         }
+        ServiceAction::Reload => "This unit does not support reload".into(),
         _ => action.tooltip().into(),
     }
 }
@@ -112,9 +173,13 @@ pub struct ServiceDetailPage {
     scope: Label,
     active_state: Label,
     sub_state: Label,
-    main_pid: Label,
-    memory: Label,
-    exec_start: Label,
+    props_rows: Vec<(adw::ActionRow, Label)>,
+    activates_row: adw::ActionRow,
+    activates: Label,
+    open_unit_btn: gtk::Button,
+    /// Unit opened by the button on the Activates row.
+    open_target: Rc<RefCell<Option<String>>>,
+    open_unit_handlers: OpenUnitHandlers,
     fragment_path: Label,
     enabled_row: adw::SwitchRow,
     action_box: gtk::FlowBox,
@@ -134,8 +199,8 @@ impl ServiceDetailPage {
 
         let empty = adw::StatusPage::builder()
             .icon_name("application-x-executable-symbolic")
-            .title("No service selected")
-            .description("Select a service from the list to view its details.")
+            .title("Nothing selected")
+            .description("Select a unit from the list to view its details.")
             .build();
 
         let content = gtk::Box::new(Orientation::Vertical, 12);
@@ -201,7 +266,7 @@ impl ServiceDetailPage {
         content.append(&actions_heading);
 
         let actions_hint = Label::builder()
-            .label("Start, stop, restart, or reload this service")
+            .label("Start, stop, restart, or reload this unit")
             .css_classes(["dimmed", "caption"])
             .halign(Align::Start)
             .wrap(true)
@@ -259,9 +324,7 @@ impl ServiceDetailPage {
         let scope = Self::value_label();
         let active_state = Self::value_label();
         let sub_state = Self::value_label();
-        let main_pid = Self::value_label();
-        let memory = Self::value_label();
-        let exec_start = Self::value_label();
+        let activates = Self::value_label();
         let fragment_path = Self::value_label();
 
         let enabled_row = adw::SwitchRow::builder()
@@ -275,10 +338,28 @@ impl ServiceDetailPage {
         group.add(&Self::row("Scope", &scope));
         group.add(&Self::row("Active State", &active_state));
         group.add(&Self::row("Sub State", &sub_state));
-        group.add(&Self::row("Main PID", &main_pid));
-        group.add(&Self::row("Memory", &memory));
+        let props_rows: Vec<(adw::ActionRow, Label)> = (0..MAX_PROPS_ROWS)
+            .map(|_| {
+                let value = Self::value_label();
+                let row = Self::row("", &value);
+                row.set_visible(false);
+                group.add(&row);
+                (row, value)
+            })
+            .collect();
+
+        let activates_row = Self::row("Activates", &activates);
+        let open_unit_btn = gtk::Button::builder()
+            .icon_name("go-next-symbolic")
+            .tooltip_text("Open the activated unit")
+            .valign(Align::Center)
+            .css_classes(["flat"])
+            .build();
+        activates_row.add_suffix(&open_unit_btn);
+        activates_row.set_visible(false);
+        group.add(&activates_row);
+
         group.add(&enabled_row);
-        group.add(&Self::row("ExecStart", &exec_start));
         group.add(&Self::row("Unit File", &fragment_path));
 
         content.append(&group);
@@ -312,6 +393,21 @@ impl ServiceDetailPage {
             });
         }
 
+        let open_target: Rc<RefCell<Option<String>>> = Rc::default();
+        let open_unit_handlers: OpenUnitHandlers = Rc::default();
+        {
+            let target = open_target.clone();
+            let handlers = open_unit_handlers.clone();
+            open_unit_btn.connect_clicked(move |_| {
+                let Some(name) = target.borrow().clone() else {
+                    return;
+                };
+                for handler in handlers.borrow().iter() {
+                    handler(name.clone());
+                }
+            });
+        }
+
         Self {
             widget: outer,
             title,
@@ -321,9 +417,12 @@ impl ServiceDetailPage {
             scope,
             active_state,
             sub_state,
-            main_pid,
-            memory,
-            exec_start,
+            props_rows,
+            activates_row,
+            activates,
+            open_unit_btn,
+            open_target,
+            open_unit_handlers,
             fragment_path,
             enabled_row,
             action_box,
@@ -356,6 +455,31 @@ impl ServiceDetailPage {
         self.set_enabled_switch(false, false, "—");
         self.set_status_chip("—", "dialog-question-symbolic", StateTone::Normal);
         self.set_actions_enabled(false);
+        for (row, _) in &self.props_rows {
+            row.set_visible(false);
+        }
+        self.activates_row.set_visible(false);
+    }
+
+    fn set_activates(&self, triggers: &[String], is_service: bool) {
+        self.activates_row
+            .set_visible(!is_service || !triggers.is_empty());
+        self.activates.set_label(&if triggers.is_empty() {
+            "—".into()
+        } else {
+            triggers.join("\n")
+        });
+        let target = triggers
+            .iter()
+            .find(|name| UnitKind::from_name(name).is_some())
+            .cloned();
+        self.open_unit_btn.set_visible(target.is_some());
+        *self.open_target.borrow_mut() = target;
+    }
+
+    /// Subscribe to the "open the activated unit" button; receives the unit name.
+    pub fn connect_open_unit<F: Fn(String) + 'static>(&self, f: F) {
+        self.open_unit_handlers.borrow_mut().push(Box::new(f));
     }
 
     pub fn set_detail(&self, detail: &UnitDetail) {
@@ -365,20 +489,18 @@ impl ServiceDetailPage {
         self.set_scope(detail.scope);
         self.active_state.set_label(&detail.active_state);
         self.sub_state.set_label(&detail.sub_state);
-        self.main_pid.set_label(&if detail.main_pid == 0 {
-            "—".into()
-        } else {
-            detail.main_pid.to_string()
-        });
-        self.memory.set_label(&match detail.memory_bytes {
-            Some(b) => format_bytes(b),
-            None => "—".into(),
-        });
-        self.exec_start.set_label(if detail.exec_start.is_empty() {
-            "—"
-        } else {
-            &detail.exec_start
-        });
+        let rows = props_rows(&detail.props, gtk::glib::real_time() as u64);
+        for (i, (row, value)) in self.props_rows.iter().enumerate() {
+            row.set_visible(i < rows.len());
+            if let Some((title, text)) = rows.get(i) {
+                row.set_title(title);
+                value.set_label(text);
+            }
+        }
+        self.set_activates(
+            &detail.triggers,
+            matches!(detail.props, UnitProps::Service { .. }),
+        );
         self.fragment_path
             .set_label(if detail.fragment_path.is_empty() {
                 "—"
@@ -399,7 +521,7 @@ impl ServiceDetailPage {
 
         // Lifecycle action sensitivity + contextual tooltips.
         let running = detail.active_state == "active";
-        self.update_action_buttons(running);
+        self.update_action_buttons(running, detail.can_reload);
     }
 
     fn set_scope(&self, scope: UnitScope) {
@@ -453,7 +575,7 @@ impl ServiceDetailPage {
         }
     }
 
-    fn update_action_buttons(&self, running: bool) {
+    fn update_action_buttons(&self, running: bool, can_reload: bool) {
         let mut i = 0;
         while let Some(child) = self.action_box.child_at_index(i) {
             if let Some(btn) = child.child().and_then(|w| w.downcast::<gtk::Button>().ok()) {
@@ -469,9 +591,8 @@ impl ServiceDetailPage {
                     if let Some(action) = action {
                         let sensitive = match action {
                             ServiceAction::Start => !running,
-                            ServiceAction::Stop
-                            | ServiceAction::Restart
-                            | ServiceAction::Reload => running,
+                            ServiceAction::Stop | ServiceAction::Restart => running,
+                            ServiceAction::Reload => running && can_reload,
                             _ => true,
                         };
                         btn.set_sensitive(sensitive);
@@ -492,8 +613,7 @@ impl Default for ServiceDetailPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{enabled_subtitle, unit_enable_can_toggle, unit_is_enabled};
-    use crate::models::{ServiceAction, UnitScope};
+    use super::*;
 
     #[test]
     fn enabled_states_map_to_switch() {
@@ -528,6 +648,39 @@ mod tests {
             assert!(enabled_subtitle(state, UnitScope::User).contains("login"));
         }
         assert!(enabled_subtitle("masked", UnitScope::User).contains("Masked"));
+    }
+
+    #[test]
+    fn props_rows_fit_the_panel() {
+        let now = 1_800_000_000_000_000;
+        let timer = UnitProps::Timer {
+            next: Some(now + 60_000_000),
+            last: None,
+            schedule: vec!["OnCalendar=daily".into(), "OnBootSec=15m 0s".into()],
+            persistent: true,
+        };
+        let rows = props_rows(&timer, now);
+        assert!(rows.len() <= MAX_PROPS_ROWS);
+        assert!(rows[0].1.ends_with("(in 1m 0s)"));
+        assert_eq!(rows[1], ("Last", "—".into()));
+        assert_eq!(rows[2].1, "OnCalendar=daily\nOnBootSec=15m 0s");
+
+        let service = UnitProps::Service {
+            main_pid: 0,
+            memory_bytes: Some(2048),
+            exec_start: String::new(),
+        };
+        let values: Vec<String> = props_rows(&service, now).into_iter().map(|r| r.1).collect();
+        assert_eq!(values, ["—", "2.0 KiB", "—"]);
+    }
+
+    #[test]
+    fn unsupported_reload_is_explained() {
+        assert!(action_tooltip(ServiceAction::Reload, true, false).contains("not support"));
+        assert_eq!(
+            action_tooltip(ServiceAction::Reload, false, false),
+            "Not running"
+        );
     }
 
     #[test]

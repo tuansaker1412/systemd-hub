@@ -4,13 +4,47 @@ use gtk4::prelude::*;
 use gtk4::{self as gtk, Align, Label, ListBox, ListBoxRow, Orientation, SelectionMode};
 use libadwaita as adw;
 
+use crate::models::UnitKind;
+
 /// Pages reachable from the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarPage {
     Dashboard,
-    Services,
+    Units(UnitKind),
     Settings,
     About,
+}
+
+impl SidebarPage {
+    /// Widget name of the page's row.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Dashboard => "dashboard",
+            Self::Units(kind) => kind.plural(),
+            Self::Settings => "settings",
+            Self::About => "about",
+        }
+    }
+
+    fn from_id(id: &str) -> Self {
+        match id {
+            "settings" => Self::Settings,
+            "about" => Self::About,
+            _ => UnitKind::ALL
+                .into_iter()
+                .find(|kind| kind.plural() == id)
+                .map_or(Self::Dashboard, Self::Units),
+        }
+    }
+}
+
+fn kind_icon(kind: UnitKind) -> &'static str {
+    match kind {
+        UnitKind::Service => "application-x-executable-symbolic",
+        UnitKind::Timer => "alarm-symbolic",
+        UnitKind::Socket => "network-transmit-receive-symbolic",
+        UnitKind::Path => "folder-symbolic",
+    }
 }
 
 pub struct Sidebar {
@@ -26,11 +60,10 @@ impl Sidebar {
             .build();
 
         list.append(&Self::row("Dashboard", "view-grid-symbolic", "dashboard"));
-        list.append(&Self::row(
-            "Services",
-            "application-x-executable-symbolic",
-            "services",
-        ));
+        for kind in UnitKind::ALL {
+            let id = SidebarPage::Units(kind).id();
+            list.append(&Self::row(kind.title(), kind_icon(kind), id));
+        }
         list.append(&Self::row(
             "Settings",
             "preferences-system-symbolic",
@@ -90,19 +123,43 @@ impl Sidebar {
     pub fn connect_page_selected<F: Fn(SidebarPage) + 'static>(&self, f: F) {
         self.list.connect_row_selected(move |_, row| {
             let Some(row) = row else { return };
-            let page = match row.widget_name().as_str() {
-                "services" => SidebarPage::Services,
-                "settings" => SidebarPage::Settings,
-                "about" => SidebarPage::About,
-                _ => SidebarPage::Dashboard,
-            };
-            f(page);
+            f(SidebarPage::from_id(row.widget_name().as_str()));
         });
+    }
+
+    /// Select a page's row, as if the user had clicked it.
+    pub fn select_page(&self, page: SidebarPage) {
+        let mut index = 0;
+        while let Some(row) = self.list.row_at_index(index) {
+            if row.widget_name() == page.id() {
+                self.list.select_row(Some(&row));
+                return;
+            }
+            index += 1;
+        }
     }
 }
 
 impl Default for Sidebar {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_ids_round_trip() {
+        let units = UnitKind::ALL.map(SidebarPage::Units);
+        let others = [
+            SidebarPage::Dashboard,
+            SidebarPage::Settings,
+            SidebarPage::About,
+        ];
+        for page in units.into_iter().chain(others) {
+            assert_eq!(SidebarPage::from_id(page.id()), page);
+        }
     }
 }

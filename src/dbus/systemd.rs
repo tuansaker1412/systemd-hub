@@ -2,12 +2,12 @@
 
 use anyhow::{Context, Result};
 use zbus::proxy;
-use zbus::proxy::MethodFlags;
+use zbus::proxy::{CacheProperties, MethodFlags};
 use zbus::zvariant::{DynamicType, OwnedObjectPath};
 use zbus::Connection;
 
-use crate::models::{ServiceAction, UnitDetail, UnitScope, UnitSummary};
-use crate::utils::classify_unit;
+use crate::models::{ServiceAction, UnitDetail, UnitKind, UnitProps, UnitScope, UnitSummary};
+use crate::utils::{classify_unit, format_duration, next_elapse, timestamp};
 
 /// Tuple returned by Manager.ListUnits.
 type UnitTuple = (
@@ -75,6 +75,12 @@ trait Unit {
 
     #[zbus(property, name = "FragmentPath")]
     fn fragment_path(&self) -> zbus::fdo::Result<String>;
+
+    #[zbus(property, name = "CanReload")]
+    fn can_reload(&self) -> zbus::fdo::Result<bool>;
+
+    #[zbus(property, name = "Triggers")]
+    fn triggers(&self) -> zbus::fdo::Result<Vec<String>>;
 }
 
 #[proxy(
@@ -90,6 +96,61 @@ trait Service {
 
     #[zbus(property, name = "ExecStart")]
     fn exec_start(&self) -> zbus::fdo::Result<Vec<ExecStartEntry>>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.systemd1.Timer",
+    default_service = "org.freedesktop.systemd1"
+)]
+trait Timer {
+    #[zbus(property, name = "NextElapseUSecRealtime")]
+    fn next_elapse_realtime(&self) -> zbus::fdo::Result<u64>;
+
+    #[zbus(property, name = "NextElapseUSecMonotonic")]
+    fn next_elapse_monotonic(&self) -> zbus::fdo::Result<u64>;
+
+    #[zbus(property, name = "LastTriggerUSec")]
+    fn last_trigger(&self) -> zbus::fdo::Result<u64>;
+
+    /// (base, calendar expression, next elapse)
+    #[zbus(property, name = "TimersCalendar")]
+    fn timers_calendar(&self) -> zbus::fdo::Result<Vec<(String, String, u64)>>;
+
+    /// (base, offset, next elapse)
+    #[zbus(property, name = "TimersMonotonic")]
+    fn timers_monotonic(&self) -> zbus::fdo::Result<Vec<(String, u64, u64)>>;
+
+    #[zbus(property, name = "Persistent")]
+    fn persistent(&self) -> zbus::fdo::Result<bool>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.systemd1.Socket",
+    default_service = "org.freedesktop.systemd1"
+)]
+trait Socket {
+    /// (type, address)
+    #[zbus(property, name = "Listen")]
+    fn listen(&self) -> zbus::fdo::Result<Vec<(String, String)>>;
+
+    #[zbus(property, name = "NConnections")]
+    fn n_connections(&self) -> zbus::fdo::Result<u32>;
+
+    #[zbus(property, name = "NAccepted")]
+    fn n_accepted(&self) -> zbus::fdo::Result<u32>;
+
+    #[zbus(property, name = "Accept")]
+    fn accept(&self) -> zbus::fdo::Result<bool>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.systemd1.Path",
+    default_service = "org.freedesktop.systemd1"
+)]
+trait Path {
+    /// (condition, path)
+    #[zbus(property, name = "Paths")]
+    fn paths(&self) -> zbus::fdo::Result<Vec<(String, String)>>;
 }
 
 /// Thin async client around one systemd manager (system or user).
@@ -114,12 +175,15 @@ impl SystemdClient {
         Ok(Self { connection, scope })
     }
 
-    /// List installed `.service` units (loaded + unit files).
+    /// List installed units of one kind (loaded + unit files).
     ///
     /// `ListUnits` only returns units currently in memory. A disabled inactive
-    /// service is often unloaded and would disappear from the UI after disable.
-    /// Merging with `ListUnitFiles` keeps those services visible (inactive/dead).
-    pub async fn list_services(&self) -> Result<Vec<UnitSummary>> {
+    /// unit is often unloaded and would disappear from the UI after disable.
+    /// Merging with `ListUnitFiles` keeps those units visible (inactive/dead).
+    ///
+    /// Services need no extra columns; for other kinds the type-specific
+    /// properties of loaded units are read concurrently.
+    pub async fn list_units(&self, kind: UnitKind) -> Result<Vec<UnitSummary>> {
         let manager = ManagerProxy::new(&self.connection)
             .await
             .context("failed to create Manager proxy")?;
@@ -135,14 +199,136 @@ impl SystemdClient {
             }
         };
 
-        Ok(merge_units(self.scope, unit_files, units))
+        let mut merged = merge_units(self.scope, kind, unit_files, units);
+        if kind != UnitKind::Service {
+            self.load_columns(kind, &mut merged).await;
+        }
+        Ok(merged)
+    }
+
+    /// Fill `triggers` and `props`. A unit that fails keeps empty columns.
+    async fn load_columns(&self, kind: UnitKind, units: &mut [UnitSummary]) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, unit) in units.iter().enumerate() {
+            if unit.load_state != "loaded" {
+                continue;
+            }
+            let client = self.clone();
+            let path = unit.unit_path.clone();
+            tasks.spawn(async move {
+                let result = async {
+                    let triggers = client.unit_proxy(&path).await?.triggers().await?;
+                    anyhow::Ok((triggers, client.unit_props(kind, &path).await?))
+                }
+                .await;
+                (index, result)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((index, Ok((triggers, props)))) => {
+                    units[index].triggers = triggers;
+                    units[index].props = Some(props);
+                }
+                Ok((index, Err(e))) => {
+                    tracing::warn!(unit = %units[index].name, error = %format!("{e:#}"), "failed to read unit columns");
+                }
+                Err(e) => tracing::warn!(error = %e, "column task failed"),
+            }
+        }
+    }
+
+    async fn unit_proxy(&self, path: &str) -> Result<UnitProxy<'static>> {
+        UnitProxy::builder(&self.connection)
+            .path(path.to_string())?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .context("failed to create Unit proxy")
+    }
+
+    /// Read the properties specific to `kind` from the unit at `path`.
+    async fn unit_props(&self, kind: UnitKind, path: &str) -> Result<UnitProps> {
+        match kind {
+            UnitKind::Service => {
+                let service = ServiceProxy::builder(&self.connection)
+                    .path(path)?
+                    .cache_properties(CacheProperties::No)
+                    .build()
+                    .await
+                    .context("failed to create Service proxy")?;
+                Ok(UnitProps::Service {
+                    main_pid: service.main_pid().await.unwrap_or(0),
+                    memory_bytes: service
+                        .memory_current()
+                        .await
+                        .ok()
+                        .filter(|bytes| *bytes != u64::MAX),
+                    exec_start: match service.exec_start().await.unwrap_or_default().first() {
+                        Some((binary, args, ..)) if args.is_empty() => binary.clone(),
+                        Some((_, args, ..)) => args.join(" "),
+                        None => String::new(),
+                    },
+                })
+            }
+            UnitKind::Timer => {
+                let timer = TimerProxy::builder(&self.connection)
+                    .path(path)?
+                    .cache_properties(CacheProperties::No)
+                    .build()
+                    .await
+                    .context("failed to create Timer proxy")?;
+                let next = next_elapse(
+                    timer.next_elapse_realtime().await?,
+                    timer.next_elapse_monotonic().await?,
+                    glib::real_time() as u64,
+                    glib::monotonic_time() as u64,
+                );
+                Ok(UnitProps::Timer {
+                    next,
+                    last: timestamp(timer.last_trigger().await?),
+                    schedule: format_schedule(
+                        &timer.timers_calendar().await?,
+                        &timer.timers_monotonic().await?,
+                    ),
+                    persistent: timer.persistent().await?,
+                })
+            }
+            UnitKind::Socket => {
+                let socket = SocketProxy::builder(&self.connection)
+                    .path(path)?
+                    .cache_properties(CacheProperties::No)
+                    .build()
+                    .await
+                    .context("failed to create Socket proxy")?;
+                Ok(UnitProps::Socket {
+                    listen: format_listen(&socket.listen().await?),
+                    connections: socket.n_connections().await?,
+                    accepted: socket.n_accepted().await?,
+                    accept: socket.accept().await?,
+                })
+            }
+            UnitKind::Path => {
+                let proxy = PathProxy::builder(&self.connection)
+                    .path(path)?
+                    .cache_properties(CacheProperties::No)
+                    .build()
+                    .await
+                    .context("failed to create Path proxy")?;
+                Ok(UnitProps::Path {
+                    watches: format_watches(&proxy.paths().await?),
+                })
+            }
+        }
     }
 
     /// Fetch detailed properties for a single unit.
     ///
     /// Uses `GetUnit` when loaded; otherwise `LoadUnit` so disabled/unloaded
-    /// services still open in the detail panel.
+    /// units still open in the detail panel.
     pub async fn get_unit_detail(&self, name: &str) -> Result<UnitDetail> {
+        let kind = UnitKind::from_name(name)
+            .with_context(|| format!("{name} is not a supported unit type"))?;
         let manager = ManagerProxy::new(&self.connection)
             .await
             .context("failed to create Manager proxy")?;
@@ -155,17 +341,7 @@ impl SystemdClient {
                 .with_context(|| format!("LoadUnit({name}) failed (unit not loaded)"))?,
         };
 
-        let unit = UnitProxy::builder(&self.connection)
-            .path(&path)?
-            .build()
-            .await
-            .context("failed to create Unit proxy")?;
-
-        let service = ServiceProxy::builder(&self.connection)
-            .path(&path)?
-            .build()
-            .await
-            .context("failed to create Service proxy")?;
+        let unit = self.unit_proxy(&path).await?;
 
         let description = unit.description().await.unwrap_or_default();
         let active_state = unit
@@ -175,25 +351,6 @@ impl SystemdClient {
         let sub_state = unit.sub_state().await.unwrap_or_else(|_| "unknown".into());
         let load_state = unit.load_state().await.unwrap_or_else(|_| "unknown".into());
         let fragment_path = unit.fragment_path().await.unwrap_or_default();
-        let main_pid = service.main_pid().await.unwrap_or(0);
-
-        let memory_bytes = match service.memory_current().await {
-            Ok(v) if v != u64::MAX => Some(v),
-            _ => None,
-        };
-
-        let exec_start = match service.exec_start().await {
-            Ok(entries) if !entries.is_empty() => {
-                let args = &entries[0].1;
-                if args.is_empty() {
-                    entries[0].0.clone()
-                } else {
-                    args.join(" ")
-                }
-            }
-            _ => String::new(),
-        };
-
         let enabled_state = manager
             .get_unit_file_state(name)
             .await
@@ -206,9 +363,9 @@ impl SystemdClient {
             active_state,
             sub_state,
             load_state,
-            main_pid,
-            memory_bytes,
-            exec_start,
+            can_reload: unit.can_reload().await.unwrap_or(true),
+            triggers: unit.triggers().await.unwrap_or_default(),
+            props: self.unit_props(kind, &path).await?,
             fragment_path,
             enabled_state,
             unit_path: path.to_string(),
@@ -302,25 +459,28 @@ impl SystemdClient {
     }
 }
 
-/// Merge installed unit files with loaded units into one row per service.
+/// Merge installed unit files with loaded units into one row per unit of `kind`.
 fn merge_units(
     scope: UnitScope,
+    kind: UnitKind,
     unit_files: Vec<(String, String)>,
     units: Vec<UnitTuple>,
 ) -> Vec<UnitSummary> {
     let mut by_name: std::collections::HashMap<String, UnitSummary> =
         std::collections::HashMap::new();
 
-    // 1) All installed .service unit files (includes disabled / not loaded).
+    let template_suffix = format!("@.{}", kind.suffix());
+
+    // 1) All installed unit files (includes disabled / not loaded).
     for (path, enabled_state) in unit_files {
         let Some(name) = path.rsplit('/').next().map(str::to_string) else {
             continue;
         };
-        if !name.ends_with(".service") {
+        if UnitKind::from_name(&name) != Some(kind) {
             continue;
         }
         // Template definitions (foo@.service), not concrete instances.
-        if name.ends_with("@.service") {
+        if name.ends_with(&template_suffix) {
             continue;
         }
         let category = classify_unit(&path, &name, scope, enabled_state.as_str());
@@ -337,6 +497,8 @@ fn merge_units(
                 enabled_state,
                 unit_file_path: path,
                 category,
+                triggers: Vec::new(),
+                props: None,
             },
         );
     }
@@ -344,7 +506,7 @@ fn merge_units(
     // 2) Overlay live state from loaded units (running, failed, recently used, …).
     for (name, description, load_state, active_state, sub_state, _following, unit_path, ..) in units
     {
-        if !name.ends_with(".service") {
+        if UnitKind::from_name(&name) != Some(kind) {
             continue;
         }
 
@@ -370,6 +532,8 @@ fn merge_units(
                 enabled_state,
                 unit_file_path,
                 category,
+                triggers: Vec::new(),
+                props: None,
             },
         );
     }
@@ -390,6 +554,35 @@ fn merge_units(
     let mut services: Vec<UnitSummary> = by_name.into_values().collect();
     services.sort_by_key(|a| a.name.to_lowercase());
     services
+}
+
+/// Schedule lines in unit-file terms, e.g. `OnCalendar=daily`, `OnBootSec=15m 0s`.
+fn format_schedule(
+    calendar: &[(String, String, u64)],
+    monotonic: &[(String, u64, u64)],
+) -> Vec<String> {
+    let calendar = calendar
+        .iter()
+        .map(|(base, spec, _)| format!("{base}={spec}"));
+    let monotonic = monotonic.iter().map(|(base, usec, _)| {
+        let base = base.replace("USec", "Sec");
+        format!("{base}={}", format_duration(usec / 1_000_000))
+    });
+    calendar.chain(monotonic).collect()
+}
+
+fn format_listen(listen: &[(String, String)]) -> Vec<String> {
+    listen
+        .iter()
+        .map(|(kind, address)| format!("{address} ({kind})"))
+        .collect()
+}
+
+fn format_watches(paths: &[(String, String)]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|(condition, path)| format!("{condition}={path}"))
+        .collect()
 }
 
 /// Call a Manager method with interactive Polkit authorization allowed.
@@ -442,6 +635,7 @@ mod tests {
     fn merges_live_state_onto_unit_files() {
         let merged = merge_units(
             UnitScope::System,
+            UnitKind::Service,
             vec![
                 file("/usr/lib/systemd/system/nginx.service"),
                 file("/usr/lib/systemd/system/apache2.service"),
@@ -464,6 +658,7 @@ mod tests {
     fn skips_templates_and_other_unit_types() {
         let merged = merge_units(
             UnitScope::System,
+            UnitKind::Service,
             vec![
                 file("/usr/lib/systemd/system/getty@.service"),
                 file("/usr/lib/systemd/system/dbus.socket"),
@@ -475,9 +670,45 @@ mod tests {
     }
 
     #[test]
+    fn lists_only_the_requested_kind() {
+        let merged = merge_units(
+            UnitScope::System,
+            UnitKind::Timer,
+            vec![
+                file("/usr/lib/systemd/system/backup.service"),
+                file("/usr/lib/systemd/system/backup.timer"),
+                file("/usr/lib/systemd/system/backup@.timer"),
+            ],
+            vec![loaded("backup.service"), loaded("backup@home.timer")],
+        );
+        let names: Vec<&str> = merged.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, ["backup.timer", "backup@home.timer"]);
+    }
+
+    #[test]
+    fn formats_activation_properties() {
+        assert_eq!(
+            format_schedule(
+                &[("OnCalendar".into(), "daily".into(), 0)],
+                &[("OnBootUSec".into(), 900_000_000, 0)]
+            ),
+            ["OnCalendar=daily", "OnBootSec=15m 0s"]
+        );
+        assert_eq!(
+            format_listen(&[("Stream".into(), "/run/a.sock".into())]),
+            ["/run/a.sock (Stream)"]
+        );
+        assert_eq!(
+            format_watches(&[("PathExists".into(), "/tmp/x".into())]),
+            ["PathExists=/tmp/x"]
+        );
+    }
+
+    #[test]
     fn user_units_carry_user_scope_and_category() {
         let merged = merge_units(
             UnitScope::User,
+            UnitKind::Service,
             vec![
                 file("/usr/lib/systemd/user/dbus.service"),
                 file("/run/user/1000/systemd/generator.late/app-x@autostart.service"),

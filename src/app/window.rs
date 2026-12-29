@@ -9,9 +9,9 @@ use libadwaita::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
-use crate::models::{ServiceAction, UnitId, UnitSummary};
+use crate::models::{ServiceAction, UnitId, UnitKind, UnitSummary};
 use crate::services::{
-    JournalService, ServiceListing, SettingsService, SystemInfoService, UnitService,
+    JournalService, SettingsService, SystemInfoService, UnitListing, UnitService,
 };
 use crate::ui::{
     AboutPage, DashboardPage, InspectorPage, ServicesView, SettingsPage, Sidebar, SidebarPage,
@@ -47,11 +47,18 @@ mod imp {
         pub toast_overlay: RefCell<Option<adw::ToastOverlay>>,
         pub content_stack: RefCell<Option<gtk::Stack>>,
         pub dashboard: RefCell<Option<DashboardPage>>,
+        pub sidebar: RefCell<Option<Sidebar>>,
         pub services_view: RefCell<Option<ServicesView>>,
         pub settings_page: RefCell<Option<SettingsPage>>,
         pub about_page: RefCell<Option<AboutPage>>,
         pub unit_service: RefCell<Option<UnitService>>,
         pub selected_unit: RefCell<Option<UnitId>>,
+        /// Unit kind shown on the shared units page.
+        pub unit_kind: Cell<UnitKind>,
+        /// Listing in flight; aborted when a newer one starts.
+        pub list_task: RefCell<Option<tokio::task::AbortHandle>>,
+        /// Scroll to the open unit once the pending listing arrives.
+        pub reveal_selected: Cell<bool>,
         /// Last partial-listing warning shown, so refreshes do not repeat it.
         pub list_warning: RefCell<Option<String>>,
         pub follow_source: RefCell<Option<SourceId>>,
@@ -72,7 +79,7 @@ mod imp {
             obj.build_ui();
             obj.setup_actions();
             obj.load_dashboard();
-            obj.refresh_services();
+            obj.refresh_units();
         }
 
         fn dispose(&self) {
@@ -108,7 +115,7 @@ impl SystemdHubWindow {
         content_stack.set_hexpand(true);
         content_stack.set_vexpand(true);
         content_stack.add_named(&dashboard.widget, Some("dashboard"));
-        content_stack.add_named(&services_view.widget, Some("services"));
+        content_stack.add_named(&services_view.widget, Some("units"));
         content_stack.add_named(&settings_page.widget, Some("settings"));
         content_stack.add_named(&about_page.widget, Some("about"));
         content_stack.set_visible_child_name("dashboard");
@@ -152,16 +159,19 @@ impl SystemdHubWindow {
                     };
                     match page {
                         SidebarPage::Dashboard => stack.set_visible_child_name("dashboard"),
-                        SidebarPage::Services => stack.set_visible_child_name("services"),
+                        SidebarPage::Units(_) => stack.set_visible_child_name("units"),
                         SidebarPage::Settings => stack.set_visible_child_name("settings"),
                         SidebarPage::About => stack.set_visible_child_name("about"),
                     }
                 }
-                if page == SidebarPage::Dashboard {
-                    window.load_dashboard();
+                match page {
+                    SidebarPage::Dashboard => window.load_dashboard(),
+                    SidebarPage::Units(kind) => window.show_unit_kind(kind),
+                    _ => {}
                 }
             }
         ));
+        *imp.sidebar.borrow_mut() = Some(sidebar);
 
         if let Some(page) = imp.settings_page.borrow().as_ref() {
             page.connect_theme_changed(clone!(
@@ -224,6 +234,14 @@ impl SystemdHubWindow {
                 }
             ));
 
+            view.detail().connect_open_unit(clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |name| {
+                    window.open_related_unit(name);
+                }
+            ));
+
             // Closing the inspector (button or hide gesture) drops highlight.
             view.connect_collapse_clicked(clone!(
                 #[weak(rename_to = window)]
@@ -257,7 +275,7 @@ impl SystemdHubWindow {
             #[weak(rename_to = window)]
             self,
             move |_, _| {
-                window.refresh_services();
+                window.refresh_units();
             }
         ));
         self.add_action(&refresh_services);
@@ -328,10 +346,11 @@ impl SystemdHubWindow {
         }
     }
 
-    fn refresh_services(&self) {
+    fn refresh_units(&self) {
         let imp = self.imp();
+        let kind = imp.unit_kind.get();
         if let Some(view) = imp.services_view.borrow().as_ref() {
-            view.set_status("Loading services…");
+            view.set_status(&format!("Loading {}…", kind.plural()));
         }
 
         let Some(service) = imp.unit_service.borrow().clone() else {
@@ -339,22 +358,30 @@ impl SystemdHubWindow {
         };
 
         let (tx, rx) = async_channel::bounded(1);
-        RUNTIME.spawn(async move {
-            let result = service.list_services().await;
+        let task = RUNTIME.spawn(async move {
+            let result = service.list_units(kind).await;
             let _ = tx.send(result).await;
         });
+        if let Some(previous) = imp.list_task.replace(Some(task.abort_handle())) {
+            previous.abort();
+        }
 
         glib::spawn_future_local(clone!(
             #[weak(rename_to = window)]
             self,
             async move {
-                match rx.recv().await {
-                    Ok(Ok(ServiceListing { units, warning })) => {
+                let received = rx.recv().await;
+                // The user moved to another kind meanwhile; its own refresh follows.
+                if window.imp().unit_kind.get() != kind {
+                    return;
+                }
+                match received {
+                    Ok(Ok(UnitListing { units, warning })) => {
                         let count = units.len();
                         let imp = window.imp();
                         let previous = imp.list_warning.replace(warning.clone());
                         if let Some(warning) = warning.filter(|w| previous.as_ref() != Some(w)) {
-                            tracing::warn!(%warning, "partial service listing");
+                            tracing::warn!(%warning, "partial unit listing");
                             window.toast(&warning);
                         }
                         // Keep highlight on the unit that still has detail open.
@@ -374,19 +401,22 @@ impl SystemdHubWindow {
                         };
                         if let Some(view) = imp.services_view.borrow().as_ref() {
                             view.set_units(units, preserve.as_ref());
+                            if imp.reveal_selected.take() {
+                                if let Some(id) = preserve.as_ref() {
+                                    view.list().scroll_to_unit(id);
+                                }
+                            }
                         }
-                        tracing::info!(count, "loaded services");
+                        tracing::info!(count, kind = kind.plural(), "loaded units");
                     }
                     Ok(Err(e)) => {
-                        tracing::error!(error = %e, "failed to list services");
+                        tracing::error!(error = %e, "failed to list units");
                         if let Some(view) = window.imp().services_view.borrow().as_ref() {
                             view.set_status(&format!("Error: {e}"));
                         }
-                        window.toast(&format!("Failed to list services: {e}"));
+                        window.toast(&format!("Failed to list {}: {e}", kind.plural()));
                     }
-                    Err(e) => {
-                        tracing::error!(error = %e, "channel closed while listing services");
-                    }
+                    Err(_) => tracing::debug!("unit listing superseded by a newer one"),
                 }
             }
         ));
@@ -444,10 +474,50 @@ impl SystemdHubWindow {
         }
     }
 
+    /// Show `kind` on the shared units page, closing the current detail panel.
+    fn show_unit_kind(&self, kind: UnitKind) {
+        let imp = self.imp();
+        if imp.unit_kind.get() == kind {
+            return;
+        }
+        self.close_unit_detail();
+        imp.unit_kind.set(kind);
+        imp.reveal_selected.set(false);
+        if let Some(view) = imp.services_view.borrow().as_ref() {
+            view.list().set_kind(kind);
+        }
+        self.refresh_units();
+    }
+
+    /// Jump to the unit activated by the open timer, socket or path.
+    ///
+    /// Units only ever activate units of their own manager, so the scope carries over.
+    fn open_related_unit(&self, name: String) {
+        let imp = self.imp();
+        let Some(scope) = imp.selected_unit.borrow().as_ref().map(|id| id.scope) else {
+            return;
+        };
+        let Some(kind) = UnitKind::from_name(&name) else {
+            return;
+        };
+        if let Some(sidebar) = imp.sidebar.borrow().as_ref() {
+            sidebar.select_page(SidebarPage::Units(kind));
+        }
+        if let Some(view) = imp.services_view.borrow().as_ref() {
+            view.list().show_all_categories();
+            view.set_status(&format!("Loading {}…", kind.plural()));
+        }
+        imp.reveal_selected.set(true);
+        self.open_unit(UnitId { scope, name });
+    }
+
     /// Explicit row activate (single-click / Enter): open inspector + load detail.
     fn on_unit_activated(&self, unit: UnitSummary) {
+        self.open_unit(unit.id());
+    }
+
+    fn open_unit(&self, id: UnitId) {
         let imp = self.imp();
-        let id = unit.id();
         *imp.selected_unit.borrow_mut() = Some(id.clone());
 
         if let Some(view) = imp.services_view.borrow().as_ref() {
@@ -534,7 +604,7 @@ impl SystemdHubWindow {
     fn perform_service_action(&self, action: ServiceAction) {
         let imp = self.imp();
         let Some(id) = imp.selected_unit.borrow().clone() else {
-            self.toast("No service selected");
+            self.toast("No unit selected");
             return;
         };
         let Some(service) = imp.unit_service.borrow().clone() else {
@@ -564,7 +634,7 @@ impl SystemdHubWindow {
                                 window,
                                 move || {
                                     window.load_unit_detail(id.clone());
-                                    window.refresh_services();
+                                    window.refresh_units();
                                     let logs_open = window
                                         .imp()
                                         .services_view
