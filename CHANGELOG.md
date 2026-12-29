@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+User services, timers, sockets and paths, a unit file editor, and a dependency graph.
+
 ### Added
 
 - **User services** (`systemctl --user`): the **User** chip now lists units from the user manager, with details, lifecycle actions, enable/disable, and logs
@@ -104,7 +108,8 @@ Initial MVP of Systemd Hub.
 - Toast feedback for actions and errors
 - Keyboard shortcuts: `Ctrl+Q`, `Ctrl+R`, `Ctrl+Shift+R`
 
-[Unreleased]: https://github.com/tuansaker1412/systemd-hub/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/tuansaker1412/systemd-hub/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/tuansaker1412/systemd-hub/releases/tag/v0.2.0
 [0.1.3]: https://github.com/tuansaker1412/systemd-hub/releases/tag/v0.1.3
 [0.1.2]: https://github.com/tuansaker1412/systemd-hub/releases/tag/v0.1.2
 [0.1.0]: https://github.com/tuansaker1412/systemd-hub/releases/tag/v0.1.0

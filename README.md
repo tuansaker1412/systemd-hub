@@ -22,7 +22,7 @@ Systemd Hub is a lightweight, native desktop application for managing systemd se
 
 The app talks to systemd over D-Bus (`org.freedesktop.systemd1`) instead of spawning `systemctl` for lifecycle actions, and is designed to feel like a proper system utility:
 
-- Browse and search loaded `.service` units
+- Browse and search services, timers, sockets, and paths, for the system and your user session
 - Inspect status, PID, memory, ExecStart, and unit file path
 - Start, stop, restart, reload, enable, and disable services
 - Read service journal logs with filter, copy, and follow mode
@@ -169,12 +169,12 @@ RUST_LOG=debug cargo run
 3. Optional local packaging (after `cargo build --release`):
 
 ```bash
-VERSION=0.1.3 DISTRO=ubuntu-24.04 scripts/package-tarball.sh
-VERSION=0.1.3 DISTRO=ubuntu-24.04 scripts/package-deb.sh
+VERSION=0.2.0 DISTRO=ubuntu-24.04 scripts/package-tarball.sh
+VERSION=0.2.0 DISTRO=ubuntu-24.04 scripts/package-deb.sh
 # On Fedora with rpm-build installed:
-VERSION=0.1.3 DISTRO=fedora-latest scripts/package-rpm.sh
+VERSION=0.2.0 DISTRO=fedora-latest scripts/package-rpm.sh
 # AppImage (needs linuxdeploy tools; downloaded automatically):
-VERSION=0.1.3 scripts/package-appimage.sh
+VERSION=0.2.0 scripts/package-appimage.sh
 ```
 
 ---
@@ -244,15 +244,15 @@ GitHub Actions workflows live under `.github/workflows/`:
 3. Tag and push:
 
 ```bash
-git tag v0.1.3
-git push origin v0.1.3
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 ---
 
 ## 📝 Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes. Latest: **v0.1.3**.
+See [CHANGELOG.md](CHANGELOG.md) for release notes. Latest: **v0.2.0**.
 
 ---
 
